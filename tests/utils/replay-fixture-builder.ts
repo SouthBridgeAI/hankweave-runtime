@@ -3,7 +3,7 @@
  * e2e tests.
  *
  * Replay mode (`--replay`) re-feeds a previously captured JSONL log through the
- * REAL runtime: the log parser classifies an error `result` exactly as in
+ * REAL runtime: the runner classifies an error `result` exactly as in
  * production, driving `finalStatus="failed"` → `resolveFailurePolicy`. That makes
  * replay the deterministic, no-API seam for testing how classified failures are
  * routed (retry / shutdown / continue).
@@ -29,7 +29,7 @@ export interface ReplayCodonSpec {
   onFailure?: "abort" | "retry" | "ignore";
   /** Only meaningful with onFailure:"retry". */
   retryConfig?: { maxAttempts: number; delayMs?: number };
-  /** Model written to hank.json (default "anthropic/claude-haiku-4-5" → ClaudeAgentSDKManager). */
+  /** Model written to hank.json (default "anthropic/claude-haiku-4-5"). */
   model?: string;
   /**
    * The JSONL log lines replayed for this codon, in order. A system `init` line
@@ -53,7 +53,7 @@ export interface BuiltReplayFixture {
 
 // Static, schema-valid values lifted from a real captured init line so the log
 // parser accepts the synthetic system message (systemMessageSchema in
-// server/types/claude-session-schema.ts).
+// server/types/codon-log-schema.ts).
 const INIT_TOOLS = [
   "Task",
   "Bash",
@@ -96,54 +96,6 @@ export function assistantTextLine(text: string, opts: { sessionId: string }): Lo
       usage: { input_tokens: 3, output_tokens: 5 },
     },
     session_id: opts.sessionId,
-  };
-}
-
-/**
- * A synthetic assistant line matching `isContextExceeded()` Pattern 1
- * (server/types/types.ts): model `<synthetic>`, exactly one text block. Pass
- * either `"API Error: terminated"` or an "exceeded the ... output token
- * maximum" text. Used truncated (no result line after it) — that is the shape
- * the Agent SDK leaves behind when a session dies on context exhaustion, and
- * `BaseProcessManager.emitExit()` scans for it on every exit path, replay
- * included.
- */
-export function syntheticContextExceededLine(text: string, opts: { sessionId: string }): LogLine {
-  return {
-    type: "assistant",
-    message: {
-      model: "<synthetic>",
-      id: "msg_replayfixturesynth000",
-      type: "message",
-      role: "assistant",
-      content: [{ type: "text", text }],
-      stop_reason: null,
-      usage: { input_tokens: 3, output_tokens: 5 },
-    },
-    session_id: opts.sessionId,
-  };
-}
-
-/**
- * A `compact_boundary` system line matching `isContextExceeded()` Pattern 3:
- * the SDK compacted the session because the window filled. This is the
- * PRIMARY real-world exhaustion shape on modern SDKs (they compact instead of
- * erroring) — the codon then finishes its work normally, and the flag riding
- * the exit event terminates a `terminateOn: contextExceeded` loop.
- */
-export function compactBoundaryLine(opts: {
-  sessionId: string;
-  trigger?: "auto" | "manual";
-}): LogLine {
-  return {
-    type: "system",
-    subtype: "compact_boundary",
-    session_id: opts.sessionId,
-    compact_metadata: {
-      trigger: opts.trigger ?? "auto",
-      pre_tokens: 204564,
-      post_tokens: 23900,
-    },
   };
 }
 
@@ -230,7 +182,7 @@ export function buildReplayFixture(opts: {
         ? codon.logLines
         : [systemInitLine({ sessionId, model: "claude-haiku-4-5" }), ...codon.logLines];
 
-    const logFileName = `${codon.id}-claude.log`;
+    const logFileName = `${codon.id}-codon.log`;
     const content = `${lines.map((l) => JSON.stringify(l)).join("\n")}\n`;
     fs.writeFileSync(path.join(runDir, logFileName), content);
 

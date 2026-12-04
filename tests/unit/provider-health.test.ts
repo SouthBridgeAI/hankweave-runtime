@@ -3,12 +3,15 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ModelInfo, Models } from "../../server/llm/index.js";
+import { recordConfiguredNoOnlineModelChecks } from "../../server/model-catalog-settings.js";
 import { PROVIDER_DEFINITIONS } from "../../server/sentinels/provider-config.js";
 import {
   isModelAccessDenialError,
   ProviderHealth,
   type ProviderHealthConfig,
 } from "../../server/sentinels/provider-health.js";
+import { SentinelManager } from "../../server/sentinels/sentinel-manager.js";
+import type { CodonId } from "../../server/types/branded-types.js";
 import { Logger } from "../../server/utils.js";
 import { captureEnv, restoreEnv } from "../utils/env-test-helpers.js";
 
@@ -1069,5 +1072,60 @@ describe("isModelAccessDenialError", () => {
     expect(isModelAccessDenialError(undefined)).toBe(false);
     expect(isModelAccessDenialError(null)).toBe(false);
     expect(isModelAccessDenialError({ responseBody: 42 })).toBe(false);
+  });
+});
+
+// The runtime tells the SentinelManager which models its sentinels name: a
+// provider no sentinel uses is never asked anything, and noOnlineModelChecks
+// asks no provider anything at all.
+describe("SentinelManager — which providers it health-checks", () => {
+  const SONNET = "anthropic/claude-sonnet-4-5-20250929";
+
+  // The suite runner sets HANKWEAVE_RUNTIME_NO_ONLINE_MODEL_CHECKS=1 for every
+  // suite, which would turn the checks under test off; these tests decide it
+  // themselves (the environment variable outranks hankweave.json's setting).
+  beforeEach(() => {
+    delete process.env.HANKWEAVE_RUNTIME_NO_ONLINE_MODEL_CHECKS;
+  });
+
+  async function startManager(sentinelModels: readonly string[]) {
+    process.env.ANTHROPIC_API_KEY = "test-anthropic-key";
+    process.env.OPENAI_API_KEY = "test-openai-key";
+    fetchHandler = () => Response.json({ data: [] });
+    const registry = health();
+    const manager = new SentinelManager({
+      logger,
+      providerRegistry: registry,
+      sentinelModels,
+      waitForHealthChecks: true,
+      enablePersistence: false,
+    });
+    await manager.loadSentinelsForCodon([], "codon" as CodonId);
+    await manager.shutdown();
+    return registry.getProviderStatus();
+  }
+
+  it("checks only the providers the sentinels use", async () => {
+    await startManager([SONNET]);
+    expect(seen.map((r) => r.url)).toEqual(["https://api.anthropic.com/v1/models?limit=1"]);
+  });
+
+  it("checks nothing when no sentinel names a model", async () => {
+    await startManager([]);
+    expect(seen).toEqual([]);
+  });
+
+  it("with noOnlineModelChecks asks no provider, and counts the sentinels' providers healthy", async () => {
+    recordConfiguredNoOnlineModelChecks(true);
+    try {
+      const statuses = await startManager([SONNET]);
+      expect(seen).toEqual([]);
+      const anthropic = statuses.get("anthropic");
+      expect(anthropic?.status === "available" && anthropic.healthy).toBe(true);
+      const openai = statuses.get("openai");
+      expect(openai?.status === "available" && openai.healthy).toBe(false);
+    } finally {
+      recordConfiguredNoOnlineModelChecks(false);
+    }
   });
 });

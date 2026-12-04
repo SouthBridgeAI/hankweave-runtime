@@ -55,7 +55,7 @@ function pack(
 async function cli(args: string[], cwd: string, env: NodeJS.ProcessEnv = {}) {
   const child = Bun.spawn([process.execPath, entry, ...args], {
     cwd,
-    env: { ...process.env, ...env, HANKWEAVE_TELEMETRY: "false" },
+    env: { ...process.env, ...env },
     stdout: "pipe",
     stderr: "pipe",
   });

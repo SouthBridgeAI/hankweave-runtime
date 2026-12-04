@@ -181,7 +181,6 @@ describe("E2E: no-op rerun of a completed execution announces itself", () => {
           cwd: PROJECT_ROOT,
           env: {
             ...process.env,
-            HANKWEAVE_TELEMETRY: "0",
             PI_CODING_AGENT_DIR: piDir,
             PI_OFFLINE: "1",
           },

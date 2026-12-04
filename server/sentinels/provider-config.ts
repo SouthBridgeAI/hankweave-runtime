@@ -103,7 +103,7 @@ export const PROVIDER_DEFINITIONS: ProviderDefinition[] = [
     id: "google",
     // GEMINI_API_KEY is the standard var for the Gemini API (Google AI Studio)
     // and the embedded pi runtime's native spelling. The legacy GOOGLE_API_KEY
-    // alias was removed — one name across sentinels, wizard, and pi.
+    // alias was removed — one name across sentinels and pi.
     apiKeyEnvVar: "GEMINI_API_KEY",
     createProvider: (apiKey) =>
       createGoogleGenerativeAI({
@@ -144,7 +144,7 @@ export const PROVIDER_DEFINITIONS: ProviderDefinition[] = [
     // creds, IRSA, and IMDS are deliberately NOT supported for sentinels:
     // resolving them needs @aws-sdk/credential-providers, a ~6MB transitive
     // tree kept out of the bundle on purpose. Machines on those sources run
-    // Bedrock codons fine (both harnesses resolve the full chain themselves)
+    // Bedrock codons fine (pi resolves the credential chain itself)
     // but skip Bedrock-modeled sentinels — documented in the README FAQ.
     id: "amazon-bedrock",
     apiKeyEnvVar: "AWS_BEARER_TOKEN_BEDROCK",

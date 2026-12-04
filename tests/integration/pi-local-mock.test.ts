@@ -5,7 +5,7 @@
  *
  * Everything the replay tier bypasses runs for real here: PiSdkManager session
  * setup, pi's ModelRuntime + OpenAI client, HTTP + SSE parsing, usage/cost
- * aggregation, and pi-translation into claude-session-schema JSONL that the
+ * aggregation, and pi-translation into codon-log-schema JSONL that the
  * runtime's log parser consumes. The only fake is the far end of the wire.
  *
  * Mechanism (no production code involved):

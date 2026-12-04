@@ -21,19 +21,10 @@
           "type": "boolean",
           "description": "If true, display cost data in the TUI"
         },
-        "withoutProxy": {
-          "type": "boolean",
-          "description": "Bypass internal LLM proxy"
-        },
         "model": {
           "type": "string",
           "minLength": 1,
           "description": "Model for every codon, replacing each codon's own model. Written like a codon's model: '<provider>/<model>', e.g. 'anthropic/claude-sonnet-5-5'. Checked with its harness at startup."
-        },
-        "anthropicBaseUrl": {
-          "type": "string",
-          "format": "uri",
-          "description": "Custom Anthropic API base URL (for corporate proxies)"
         },
         "outputDirectory": {
           "type": "string",
@@ -42,11 +33,6 @@
         "executionBaseDir": {
           "type": "string",
           "description": "Where to create temp execution environments"
-        },
-        "logParsingInterval": {
-          "type": "integer",
-          "exclusiveMinimum": 0,
-          "description": "Interval for parsing Claude log files (milliseconds)"
         },
         "dataHashTimeLimit": {
           "type": "integer",
@@ -57,7 +43,7 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 255,
-          "description": "Idle timeout for WebSocket and proxy servers in seconds (0-255). This is the maximum amount of time a connection is allowed to be idle before the server closes it. A connection is idling if there is no data sent or received."
+          "description": "Idle timeout for the WebSocket server in seconds (0-255). This is the maximum amount of time a connection is allowed to be idle before the server closes it. A connection is idling if there is no data sent or received."
         },
         "shimIdleTimeout": {
           "type": "integer",
@@ -97,26 +83,6 @@
           },
           "additionalProperties": false,
           "description": "Sentinel system configuration"
-        },
-        "telemetry": {
-          "type": "object",
-          "properties": {
-            "enabled": {
-              "type": "boolean",
-              "description": "Enable or disable telemetry"
-            },
-            "endpoint": {
-              "type": "string",
-              "format": "uri",
-              "description": "Custom telemetry endpoint URL"
-            },
-            "debug": {
-              "type": "boolean",
-              "description": "Print payloads to console instead of sending"
-            }
-          },
-          "additionalProperties": false,
-          "description": "Telemetry configuration"
         },
         "budget": {
           "type": "object",

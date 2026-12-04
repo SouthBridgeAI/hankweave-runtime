@@ -96,6 +96,21 @@ describe("CleanupCommand", () => {
     expect(fs.existsSync(executionDir)).toBe(false);
   });
 
+  test("without --yes and without a terminal, refuses and removes nothing", async () => {
+    // bun test runs with NODE_ENV=test and piped stdio: no terminal to ask on.
+    const executionDir = path.join(executionRoot, "1234567-abc-def123");
+    await fs.promises.mkdir(path.join(executionDir, ".hankweave"), { recursive: true });
+
+    const result = await new CleanupCommand({
+      executionPath: executionDir,
+      skipConfirmation: false,
+    }).execute();
+
+    expect(result.success).toBe(false);
+    expect(result.errors[0]).toContain("--yes");
+    expect(fs.existsSync(executionDir)).toBe(true);
+  });
+
   test("skips execution directory with running server", async () => {
     // Create a mock execution directory with lock file
     const executionDir = path.join(executionRoot, "1234567-abc-def123");

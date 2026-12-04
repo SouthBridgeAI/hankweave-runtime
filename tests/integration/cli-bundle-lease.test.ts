@@ -37,7 +37,6 @@ test("the bundled Node CLI accepts its own lease and completes a replay", async 
       {
         env: {
           ...process.env,
-          HANKWEAVE_TELEMETRY: "0",
           HANKWEAVE_TRACE_BRAINTRUST: "",
           HANKWEAVE_TRACE_LANGFUSE: "",
         },
@@ -98,7 +97,6 @@ test("the bundled Node CLI retries a held lease and resumes setup after release"
       {
         env: {
           ...process.env,
-          HANKWEAVE_TELEMETRY: "0",
           HANKWEAVE_TRACE_BRAINTRUST: "",
           HANKWEAVE_TRACE_LANGFUSE: "",
         },

@@ -117,11 +117,9 @@ export const modelInfoSchema = z.object({
   // Supported formats
   modalities: modalitiesSchema,
 
-  // Harness routing override: set only by config validation when the user
-  // explicitly spelled "pi/…" — never present in models.dev data. Harness
-  // selection is otherwise late-bound at dispatch (selectHarness in
-  // provider-ids.ts); this field forces the pi harness for models that would
-  // default to the Claude Agent SDK.
+  // Explicit runner choice from pi/… — never present in models.dev data.
+  // Preserve this in saved plans even while pi is the only runtime, so future
+  // runner defaults cannot override the choice. Absent means no explicit choice.
   harnessOverride: z.literal(PI_HARNESS).optional(),
 
   // Optional metadata

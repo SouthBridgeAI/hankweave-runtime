@@ -5,12 +5,11 @@
  */
 
 import { describe, expect, test } from "bun:test";
+import { computeRetryDelayMs, MAX_RETRY_DELAY_MS } from "../../server/error-classification.js";
 import {
   classifyApiErrorText,
-  computeRetryDelayMs,
-  MAX_RETRY_DELAY_MS,
   parseRetryAfterMs,
-} from "../../server/error-classification.js";
+} from "../../server/harness/failure-classification.js";
 
 describe("parseRetryAfterMs", () => {
   describe("header / JSON forms (bare value is seconds, per RFC 9110)", () => {

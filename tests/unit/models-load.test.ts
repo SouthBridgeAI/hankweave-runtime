@@ -3,13 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { loadRuntimeConfig, validateHank } from "../../server/config.js";
-import { ClaudeModelCheck } from "../../server/harness/claude/model-check.js";
 import { PiModelCheck } from "../../server/harness/pi/model-check.js";
 import { modelHarnesses } from "../../server/harnesses.js";
 import {
   type HarnessCheckOptions,
   type HarnessCheckResult,
-  type HarnessCheckStep,
   type HarnessModelCheck,
   type ModelCheck,
   type ModelInfo,
@@ -67,7 +65,6 @@ function fakeHarness(
     runs?: (provider: string, modelId: string) => boolean;
     offlineRow?: NonNullable<HarnessModelCheck["offlineRow"]>;
     adopt?: NonNullable<HarnessModelCheck["adopt"]>;
-    info?: NonNullable<HarnessModelCheck["info"]>;
   } = {},
 ): HarnessModelCheck {
   const answer = options.answer ?? yes(harness);
@@ -82,7 +79,6 @@ function fakeHarness(
     },
     ...(options.offlineRow ? { offlineRow: options.offlineRow } : {}),
     ...(options.adopt ? { adopt: options.adopt } : {}),
-    ...(options.info ? { info: options.info } : {}),
   };
 }
 
@@ -665,8 +661,6 @@ describe("Models.load: sentinel models", () => {
     const forced = report.find((line) => line.startsWith("! sentinel 'forced' of codon 'c0': "));
     expect(forced).toBeDefined();
     expect(forced).not.toContain("will be skipped");
-    // Sentinels are not codon harness reports.
-    expect(models.harnessReports().map((r) => r.modelId)).toEqual([]);
   });
 });
 
@@ -1306,51 +1300,6 @@ describe("Models.load: harness answers", () => {
 });
 
 describe("Models: reports", () => {
-  const steps: HarnessCheckStep[] = [
-    { name: "sdk_installed", passed: true, message: "Claude Agent SDK found (version 9.9.9)" },
-    { name: "model_catalog", passed: true, message: "The model catalog lists it" },
-  ];
-  const info = () => ({
-    shim: { name: "claude-agent-sdk-manager", version: "9.9.9" },
-    agent: { name: "claude-agent-sdk", version: "9.9.9" },
-  });
-
-  it("returns per-codon harness reports in the self-test shape", async () => {
-    const models = await load(
-      {
-        hank: {
-          hank: [
-            codon("c0", "anthropic/claude-haiku-4-5", {
-              sentinels: [{ sentinelConfig: sentinel("s", "anthropic/claude-haiku-4-5") }],
-            }),
-            codon("c1", "sonnet"),
-          ],
-        },
-      },
-      {
-        harnesses: {
-          codon: [claude({ info, answer: () => ({ ok: true, evidence: "catalog", steps }) }), pi()],
-          sentinel: [aiSdk({ answer: () => ({ ok: true, evidence: "catalog", steps }) })],
-        },
-      },
-    );
-
-    expect(models.harnessReports()).toEqual([
-      {
-        modelId: "claude-haiku-4-5",
-        modelName: bundled("anthropic", "claude-haiku-4-5").name,
-        provider: "anthropic",
-        passed: true,
-        result: {
-          shim: info().shim,
-          agent: { ...info().agent, found: true },
-          checks: steps,
-          overall: { passed: true, message: "All checks passed" },
-        },
-      },
-    ]);
-  });
-
   it("prints each confirmed model with its evidence, and each rejection with its origin", async () => {
     const models = await load({ hank: hankOf(["anthropic/claude-haiku-4-5", "sonnet"]) });
 
@@ -1569,7 +1518,7 @@ describe("Models.load with the real harness checks", () => {
           },
         },
         {
-          harnesses: { codon: [new ClaudeModelCheck(), new PiModelCheck()], sentinel: [] },
+          harnesses: { codon: [new PiModelCheck()], sentinel: [] },
           env: bareEnv(),
           network: false,
         },
@@ -1592,7 +1541,7 @@ describe("Models.load with the real harness checks", () => {
     }
   });
 
-  it("the Claude route confirms a catalog model offline and a keyless sentinel is skipped", async () => {
+  it("Pi confirms an Anthropic model offline and a keyless sentinel is skipped", async () => {
     const models = await load(
       {
         hank: {
@@ -1605,7 +1554,7 @@ describe("Models.load with the real harness checks", () => {
       },
       {
         harnesses: {
-          codon: [new ClaudeModelCheck(), new PiModelCheck()],
+          codon: [new PiModelCheck()],
           sentinel: [new AiSdkModelCheck()],
         },
         env: { ...bareEnv(), ANTHROPIC_API_KEY: "sk-ant-test-never-valid" },
@@ -1614,10 +1563,7 @@ describe("Models.load with the real harness checks", () => {
     );
 
     const haiku = confirmed(models.check("anthropic/claude-haiku-4-5"));
-    expect(haiku.provenance?.evidence).toBe("catalog");
-    expect(models.harnessReports()[0]?.result.checks.map((c) => c.name)).toContain(
-      "authentication",
-    );
+    expect(haiku.provenance?.evidence).toBe("pi catalog");
     expect(failed(models.check("openai/gpt-5.6-sol", "sentinel"))).toMatchObject({
       kind: "no-credentials",
       stage: "harness",

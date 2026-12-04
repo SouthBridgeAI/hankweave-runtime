@@ -15,12 +15,12 @@ export function runTokenUsageTests(testState: TestState, testDir: string) {
 
   for (const codonId of ["codon-1", "codon-2", "codon-3"]) {
     test(`${codonId} token usage events match log messages`, () => {
-      // Log files are now in .hankweave/runs/{runId}/{codonId}-claude.log
+      // Log files are now in .hankweave/runs/{runId}/{codonId}-codon.log
       // We need to find the run directory first
       const runFolder = findFirstRunFolder(testDir);
 
       if (runFolder) {
-        const logPath = path.join(runFolder, `${codonId}-claude.log`);
+        const logPath = path.join(runFolder, `${codonId}-codon.log`);
         if (fs.existsSync(logPath)) {
           const logEntries = readJSONLFile(logPath);
 

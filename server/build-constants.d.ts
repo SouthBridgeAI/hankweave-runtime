@@ -10,3 +10,9 @@
 declare const BUILD_VERSION: string;
 declare const BUILD_DATE: string;
 declare const BUILD_TARGET: string;
+/**
+ * Version of the embedded pi coding agent. pi derives its own VERSION from
+ * its package.json at runtime, which the single-file binary does not carry
+ * (it reports "0.0.0" there), so the build stamps the installed version in.
+ */
+declare const BUILD_PI_VERSION: string;

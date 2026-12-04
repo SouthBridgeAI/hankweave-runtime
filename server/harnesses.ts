@@ -1,20 +1,22 @@
 import fs from "node:fs";
 import path from "node:path";
 import { readRawHankJson } from "./config.js";
-import { ClaudeModelCheck } from "./harness/claude/model-check.js";
-import { PiModelCheck } from "./harness/pi/model-check.js";
+import { OmpModelCheck, ompBinary, pi } from "./harness/index.js";
 import type { HarnessModelCheck, RawModelConfigs } from "./llm/index.js";
 import { AiSdkModelCheck } from "./sentinels/model-check.js";
 
 /**
- * The harnesses model validation asks, in routing order (spec 72): codon
- * models are offered to the Claude Agent SDK, then Pi — the first whose
- * `runs` is true wins, "pi/…" forcing Pi — and sentinel models to the AI SDK
- * alone. Every entry point (run, --validate, replay, cleanup, pack, bundle
+ * The harnesses model validation asks (spec 72): codon models are offered
+ * to the one codon runtime (omp when `HANKWEAVE_OMP` names one, else Pi, when
+ * this build has it), and sentinel models to the AI SDK alone.
+ * Every entry point (run, --validate, replay, cleanup, pack, bundle
  * verification) builds its lists here.
  */
 export function codonHarnesses(): HarnessModelCheck[] {
-  return [new ClaudeModelCheck(), new PiModelCheck()];
+  const omp = ompBinary();
+  if (omp) return [new OmpModelCheck(omp)];
+  // A build without pi and no omp: none (a run refuses at startup, server/index.ts).
+  return pi ? [pi.modelCheck()] : [];
 }
 
 export function sentinelHarnesses(): HarnessModelCheck[] {

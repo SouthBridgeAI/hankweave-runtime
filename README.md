@@ -4,7 +4,7 @@
 
 # hankweave
 
-[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](./LICENSE.md)
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](./LICENSE)
 [![npm](https://img.shields.io/npm/v/hankweave)](https://www.npmjs.com/package/hankweave)
 [![Docs](https://img.shields.io/badge/docs-hankweave.southbridge.ai-green)](https://hankweave.southbridge.ai)
 
@@ -35,7 +35,7 @@ Hankweave takes care of long-running executions, while:
 - **Sentinels** monitor the event stream in real time to catch drift, laziness, and convention violations - functioning as error detectors, narrators, and real-time evals while keeping the core agent focused.
 - **Looping** sequences repeat complex tasks, trading compute for reliability using Agentic Dynamic Programming.
 - **Budgets** let hank authors and operators independently express cost, time, and token limits. The runtime resolves competing preferences, distributes budgets across codons and loops, and enforces them in real time — including budget-driven variable loop termination.
-- **Harness abstraction** lets hanks run on Claude Code, Codex, Gemini CLI, Pi, OpenCode, or any agent that exposes the right capabilities. Test in your preferred coding agent, then freeze and ship. Swap harnesses seamlessly, or build new ones using [Clausetta](./learning/examples/clausetta/), our hank for auto-generating shims.
+- **One embedded runtime** — every codon runs on the embedded Pi coding agent, which routes to Anthropic, Google, OpenAI, Z.AI, OpenRouter, AWS Bedrock, and more. Test in your preferred coding agent, then freeze and ship. Swap models seamlessly.
 - **Rigs** provide deterministic code loading and workspace setup, so the same codon runs the same way every time.
 - **Checkpointing and rollbacks** create git snapshots at every codon boundary. When something fails, roll back to any point and try a different approach.
 - **Structured event journal** traces every tool call and decision back to its source, making it possible to pinpoint where a 20-hour run went wrong.
@@ -62,7 +62,7 @@ Today, Hankweave is responsible for executing all reliable AI work at Southbridg
 
 ## How Hankweave Works
 
-The Hankweave runtime is a **server** that orchestrates agent harnesses - Claude Code, Codex, Gemini CLI, Pi, OpenCode, and others - to execute hanks reliably. Written entirely in Typescript, Hankweave is designed to be a configurable bottom-of-the-stack runtime that can run almost anywhere. Here's the full picture:
+The Hankweave runtime is a **server** that orchestrates the embedded Pi coding agent (covering Anthropic, Google, OpenAI, Z.AI, OpenRouter, AWS Bedrock models, and more) to execute hanks reliably. Written entirely in Typescript, Hankweave is designed to be a configurable bottom-of-the-stack runtime that can run almost anywhere. Here's the full picture:
 
 ```
         ┌─────────────────────────────────┐
@@ -84,12 +84,12 @@ The Hankweave runtime is a **server** that orchestrates agent harnesses - Claude
    EVENTS (WebSocket)                                                     ORCHESTRATES
           │                                                                       │
           ▼                                                                       ▼
-┌─────────────────────────┐             ┌────────┐ ┌────────┐ ┌────────┐ ┌────────┐ ┌──────────┐
-│       CONSUMERS         │             │ Claude │ │ Gemini │ │ Codex  │ │   Pi   │ │ OpenCode │
-│                         │             │ Code   │ │ CLI    │ │        │ │        │ │          │
-│  Basic CLI (included)   │             └───┬────┘ └───┬────┘ └───┬────┘ └───┬────┘ └────┬─────┘
-│  Data pipelines         │                 │          │          │          │           │
-│  CI systems             │                 └──────────┴──────────┴──────────┴───────────┘
+┌─────────────────────────┐             ┌─────────────────────────────────────────────────┐
+│       CONSUMERS         │             │           Pi coding agent (embedded)            │
+│                         │             │  Anthropic, Google, OpenAI, Z.AI, Bedrock,      │
+│  Basic CLI (included)   │             │  OpenRouter, any pi/<provider>/<model>          │
+│  Data pipelines         │             └────────────────────────┬────────────────────────┘
+│  CI systems             │                                      │
 │  Custom UIs             │                                    │
 │                         │                                    ▼
 └─────────────────────────┘             ┌─────────────────────────────────────────────┐
@@ -102,11 +102,11 @@ The Hankweave runtime is a **server** that orchestrates agent harnesses - Claude
 
 You give Hankweave three things: a **hank** (the program), **runtime config** (API keys, model settings), and **data** (the files you want to process, mounted read-only). The runtime orchestrates agent harnesses on one side, and streams events out via WebSocket on the other.
 
-Because Hankweave orchestrates existing agent harnesses rather than reimplementing them, you get the full capability of tools like [Claude Code](https://docs.anthropic.com/en/docs/claude-code) and [Codex](https://openai.com/index/introducing-codex/) - including their evolving tool sets - while Hankweave handles the orchestration, isolation, and state management. The event stream also enables custom triggers for more complex behavior: sentinels that keep agentic runs on track, cost monitors, real-time documentation, and more.
+Because Hankweave orchestrates an existing agent harness rather than reimplementing one, you get the full capability of the [Pi coding agent](https://github.com/badlogic/pi-mono) - including its evolving tool set - while Hankweave handles the orchestration, isolation, and state management. The event stream also enables custom triggers for more complex behavior: sentinels that keep agentic runs on track, cost monitors, real-time documentation, and more.
 
 ## Getting started
 
-- **Try it**: `bunx hankweave` walks you through setup and runs an example hank.
+- **Try it**: `npx hankweave --init` in an empty folder scaffolds a small example hank; its README says which API keys it needs, and `npx hankweave hank.json ./data` runs it.
 - **See a real hank**: Browse the [examples](./learning/examples/) to see annotated hanks from our production work.
 - **Read the docs**: The [full documentation](https://hankweave.southbridge.ai) covers concepts, guides, and the complete reference.
 - **Give your agent the reference**: Install the [`hankweave-docs` skill](./docs/README.md) with `npx skills add SouthBridgeAI/hankweave-runtime/docs/hankweave-docs --skill hankweave-docs -g`.
@@ -130,7 +130,7 @@ When something breaks - as all agentic things eventually do - hanks give you way
 - Agents lazy or ignoring conventions? **Add [sentinels](#one-more-thing)** (real-time monitors on the event stream).
 - Problems too complex, or context rotting? **Break work into separate codons** (sealed agentic blocks that can be separately evaluated).
 - Brittle, complex repeated operations? **Add rigs** (deterministic setups for each agentic block or codon).
-- Need high-context understanding AND high-reasoning? **Mix and match harnesses** - use Claude Code for targeted work, Codex for planning, Gemini for writing/specifications, etc.
+- Need high-context understanding AND high-reasoning? **Mix and match models** - use Claude for targeted work, GPT models for planning, Gemini for writing/specifications, etc.
 
 Hanks are declarative - everything about an agentic run lives in one place, making every decision traceable. Over time, hanks accumulate wisdom: edge cases become fixes, fixes become knowledge, knowledge becomes reliability.
 
@@ -167,7 +167,7 @@ From our testing, we believe that the future consumers of hanks will be AI model
 <details>
 <summary><strong>Can't Claude Code do this?</strong></summary>
 
-Claude Code is where you develop. Hankweave is where you ship. Think of it like the difference between a REPL session and a deployed service - one is for exploration, the other is for reliability. Because Hankweave orchestrates existing harnesses rather than reimplementing them, you get the full capability of tools like Claude Code and Codex - including their evolving tool sets - while Hankweave handles orchestration, isolation, checkpointing and state management.
+Claude Code is where you develop. Hankweave is where you ship. Think of it like the difference between a REPL session and a deployed service - one is for exploration, the other is for reliability. Because Hankweave orchestrates an existing harness rather than reimplementing one, you get the full capability of the Pi coding agent - including its evolving tool set - while Hankweave handles orchestration, isolation, checkpointing and state management.
 
 </details>
 
@@ -262,14 +262,16 @@ Hankweave includes per-codon [cost and token tracking](https://hankweave.southbr
 <details>
 <summary><strong>What models and harnesses are supported?</strong></summary>
 
-Five agent harnesses ship with Hankweave: **Claude Code** (via the Agents SDK, in-process), **Gemini CLI**, **Codex**, **Pi** (embedded — no external CLI install needed), and **OpenCode** (all via shims). You can mix harnesses in the same hank — use Claude for targeted coding, Gemini for writing, Codex for planning. And you can build new ones: if an agent exposes the required capabilities, you can run the polymorphic hank, plug in information about the agent you want supported, and Hankweave - using a hank - will build a shim to connect it.
+One runtime ships, embedded as a library (no external CLI to install): the **Pi coding agent**. Every codon runs on it — Anthropic Claude, Google Gemini, OpenAI GPT, Z.AI GLM, Kimi via OpenRouter, AWS Bedrock, and any model pi can serve. Write every model as `<provider>/<model>`, exactly as Pi knows it (`anthropic/claude-sonnet-5-5`, `google/gemini-2.5-flash`); the `pi/<provider>/<model>` spelling names the Pi runner explicitly.
+
+**Anthropic authentication.** We recommend an API key: `ANTHROPIC_API_KEY`. Pi's own logins keep working too: hankweave reads pi's credential store (`~/.pi/agent/auth.json`, filled by `pi` → `/login`). Using a Claude subscription through pi is governed by Anthropic's terms and is your responsibility; hankweave neither provides a login for it nor blocks it, and never reads Claude Code's own login.
 
 </details>
 
 <details>
 <summary><strong>Can I use a model released after my Hankweave version?</strong></summary>
 
-Yes, without upgrading. A model is accepted once the harness that will run it confirms it can: Pi checks its own catalog (refreshed from pi.dev when it lacks the model), and the Claude Code harness checks hankweave's catalog, asking Anthropic's model list with your API key for an id the catalog lacks. Only then does hankweave price the model, from a catalog it keeps current at runtime: the models.dev data bundled with your version, a cached copy of the live models.dev catalog, LiteLLM prices, a small reviewed file of corrections that ships with each release, and, for a model none of those lists, Pi's own row. `hankweave --validate` prints what confirmed each model, where its record came from, and how its price is known.
+Yes, without upgrading. A model is accepted once Pi confirms it can run it: Pi checks its own catalog, refreshed from pi.dev when it lacks the model. Only then does hankweave price the model, from a catalog it keeps current at runtime: the models.dev data bundled with your version, a cached copy of the live models.dev catalog, LiteLLM prices, a small reviewed file of corrections that ships with each release, and, for a model none of those lists, Pi's own row. `hankweave --validate` prints what confirmed each model, where its record came from, and how its price is known.
 
 If no source knows the model yet, or you pay different rates, declare it in a `models` block in `hank.json` or `hankweave.json`. A declared `cost` is what budgets use and what the run records, even for a model the harness prices itself:
 
@@ -281,7 +283,7 @@ If no source knows the model yet, or you pay different rates, declare it in a `m
 
 For a model the catalog already knows, an entry can give just the `cost` you pay (`{ "id": "anthropic/claude-sonnet-5-5", "cost": { "input": 2.5, "output": 12 } }`). An entry must name a provider the catalog lists: declare a model you reach through `openai-codex` as `openai/…`. A declared model Pi's catalog lacks is added to Pi's catalog for the run, with request settings copied from its newest sibling.
 
-Names must match exactly: every model is `<provider>/<model>`, case-sensitive, with no shortcuts (`sonnet`, `opus`, `gpt-5.6` are gone) and no provider inferred. A wrong name fails with the rule and ids to copy instead of quietly running a similar model; `pi/<provider>/<model>` forces the Pi harness, and `openrouter/<org>/<model>` runs through OpenRouter on Pi. A model with no known price counts against dollar budgets at a flagged ceiling estimate; set `"budget": { "unpricedModels": "refuse" }` in `hankweave.json` to fail validation instead.
+Names must match exactly: every model is `<provider>/<model>`, case-sensitive, with no shortcuts (`sonnet`, `opus`, `gpt-5.6` are gone) and no provider inferred. A wrong name fails with the rule and ids to copy instead of quietly running a similar model; `pi/<provider>/<model>` names the Pi runner explicitly, and `openrouter/<org>/<model>` runs through OpenRouter. A model with no known price counts against dollar budgets at a flagged ceiling estimate; set `"budget": { "unpricedModels": "refuse" }` in `hankweave.json` to fail validation instead.
 
 </details>
 
@@ -326,12 +328,12 @@ The primary difference is that Hankweave treats the agentic loop (including the 
 
 </details>
 
-## Terms
+## License
 
 > [!WARNING]
 > Hankweave is a research-snapshot, provided as-is. Hankweave might break backwards compatibility as we discover new primitives and abstractions. We'll do our best not to - or to provide automated methods for migration - but we're really only three humans.
 
-Please read our [NOTICE](./NOTICE.md) file for more details.
+Hankweave is licensed under the [Apache License 2.0](./LICENSE). [NOTICE](./NOTICE) holds the copyright notice and says where each build lists the licences of the third-party software it carries.
 
 ---
 

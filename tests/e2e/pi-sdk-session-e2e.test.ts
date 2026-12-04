@@ -1,14 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
-import { ClaudeLogParser } from "../../server/claude-log-parser.js";
-import { PiSdkManager } from "../../server/pi-sdk-manager.js";
+import { PiSdkManager } from "../../server/harness/pi/sdk-manager.js";
 import type {
   AssistantMessage,
   ResultMessage,
   SystemMessage,
   UserMessage,
-} from "../../server/types/claude-session-schema.js";
+} from "../../server/types/codon-log-schema.js";
 import type { Codon } from "../../server/types/types.js";
 import { Logger } from "../../server/utils.js";
 import { createTestCodon } from "../utils/test-codon-factory.js";
@@ -44,26 +43,25 @@ async function runSessionToCompletion(
 ): Promise<SessionResult> {
   const sessionLogPath = path.join(tempDir, `session-${codon.id}.jsonl`);
 
-  const logParser = new ClaudeLogParser({
-    logPath: sessionLogPath,
-    codonId: codon.id,
-    parsingInterval: 100,
-  });
+  const manager = new PiSdkManager(executionPath, executionPath, logger, sessionLogPath);
+  // Collect records delivered directly by the manager.
+  const allMessages: Array<SystemMessage | AssistantMessage | UserMessage | ResultMessage> = [];
+  manager.on("message", (msg) => allMessages.push(msg));
 
-  const manager = new PiSdkManager(executionPath, executionPath, logger, logParser);
-
+  if (!codon.promptText) throw new Error("Session test requires inline prompt text");
   const actualLogPath = await manager.spawn(codon, previousSessionId, {
-    logPath: sessionLogPath,
+    prompt: codon.promptText,
+    systemPrompt: null,
   });
   console.log(`    ✓ Spawned in-process Pi session, log: ${actualLogPath}`);
 
   await new Promise<void>((resolve, reject) => {
     const timeout = setTimeout(() => {
-      manager.kill("SIGTERM").catch(console.error);
+      manager.kill().catch(console.error);
       reject(new Error(`Session ${codon.id} timed out after ${timeoutMs}ms`));
     }, timeoutMs);
 
-    manager.on("exit", (code, contextExceeded) => {
+    manager.on("exit", ({ exitCode: code, contextExceeded }) => {
       clearTimeout(timeout);
       console.log(`    ✓ Session completed (exit code: ${code})`);
       if (contextExceeded) {
@@ -96,8 +94,7 @@ async function runSessionToCompletion(
   }
   console.log(`    ✓ Session ID: ${sessionId}`);
 
-  const allMessages = logParser.getAllMessages();
-  logParser.stop();
+  await manager.dispose();
 
   return { sessionId, logPath: actualLogPath, allMessages };
 }
@@ -230,13 +227,7 @@ describe("Pi SDK Manager Integration Test", () => {
 
   test("pi self-test via PiSdkManager", async () => {
     const selfTestLogPath = path.join(tempDir, "self-test-log.jsonl");
-    const logParser = new ClaudeLogParser({
-      logPath: selfTestLogPath,
-      codonId: "self-test-codon",
-      parsingInterval: 100,
-    });
-
-    const manager = new PiSdkManager(executionPath, executionPath, logger, logParser);
+    const manager = new PiSdkManager(executionPath, executionPath, logger, selfTestLogPath);
     const result = await manager.runSelfTest("anthropic/claude-haiku-4-5");
 
     console.log(`    ✓ Self-test: ${result.overall.passed ? "PASSED" : "FAILED"}`);
@@ -263,7 +254,7 @@ describe("Pi SDK Manager Integration Test", () => {
 
     expect(typeof result.overall.passed).toBe("boolean");
 
-    logParser.stop();
+    await manager.dispose();
     console.log("✅ Test passed: Pi self-test via PiSdkManager\n");
   }, 30000);
 });

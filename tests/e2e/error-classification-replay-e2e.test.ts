@@ -21,7 +21,8 @@
  * The single-attempt scenarios (permanent / ignore / abort) terminate normally.
  *
  * Companion unit coverage: tests/unit/error-classification.test.ts,
- * tests/unit/codon-runner-transient-crash-retry.test.ts.
+ * tests/unit/base-process-manager-recording.test.ts (the exit verdict),
+ * tests/unit/codon-runner-harness-error.test.ts.
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { type LaunchedServer, launchHankweave } from "../utils/hankweave-server-test-helpers.js";

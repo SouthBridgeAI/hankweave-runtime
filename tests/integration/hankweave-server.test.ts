@@ -94,7 +94,7 @@ describe("HankweaveRuntime", () => {
       JSON.stringify({
         version: "1.2.0",
         createdAt: "original",
-        runtime: { port: 1234, proxyPort: 1235 },
+        runtime: { port: 1234 },
       }),
     );
 
@@ -139,10 +139,8 @@ describe("HankweaveRuntime", () => {
           healthCheckGracePeriodMs: 0,
           waitForAllHealthChecks: false,
         },
-        logParsingInterval: 1000,
         dataHashTimeLimit: 5000,
         toolResultTruncateLength: 2500,
-        withoutProxy: true,
         handshakeHistoryLimit: 50,
         version: "1.0.0",
       },

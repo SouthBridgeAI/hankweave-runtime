@@ -23,7 +23,10 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          # Pinned, as the private repo's setup-environment action is: the same
+          # commit then builds byte-identical files, so a release's source map
+          # (not shipped) can be rebuilt from its tag.
+          bun-version: '1.3.14'
 
       # No `registry-url` on purpose. With it set, setup-node writes
       # `//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}` into the runner's
@@ -138,11 +141,9 @@ jobs:
           - target: linux-arm64
             os: ubuntu-latest
             can_test: false
-            cross_compile: true
           - target: darwin-x64
             os: macos-latest
             can_test: false
-            cross_compile: true
           - target: darwin-arm64
             os: macos-latest
             can_test: true
@@ -157,14 +158,10 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: '1.3.14'
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
-
-      - name: Install cross-platform SDK binaries
-        if: matrix.cross_compile
-        run: bun scripts/install-cross-platform-binaries.ts ${{ matrix.target }}
 
       - name: Build executable
         run: bun scripts/build-executable.ts ${{ matrix.target }}
@@ -183,7 +180,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: hankweave-${{ matrix.target }}
-          path: releases/hankweave${{ matrix.target == 'windows-x64' && '.exe' || '' }}
+          path: |
+            releases/hankweave${{ matrix.target == 'windows-x64' && '.exe' || '' }}
+            releases/THIRD_PARTY_LICENSES
           if-no-files-found: error
 
   create-release:
@@ -221,6 +220,16 @@ jobs:
           mv artifacts/hankweave-darwin-x64/hankweave release-assets/hankweave-darwin-x64
           mv artifacts/hankweave-darwin-arm64/hankweave release-assets/hankweave-darwin-arm64
           mv artifacts/hankweave-windows-x64/hankweave.exe release-assets/hankweave-windows-x64.exe
+
+          # The licence files travel with the binaries. Every platform's binary
+          # carries the same packages, so their THIRD_PARTY_LICENSES must agree.
+          for target in linux-arm64 darwin-x64 darwin-arm64 windows-x64; do
+            if ! cmp -s artifacts/hankweave-linux-x64/THIRD_PARTY_LICENSES "artifacts/hankweave-${target}/THIRD_PARTY_LICENSES"; then
+              echo "::error::THIRD_PARTY_LICENSES differs between linux-x64 and ${target}"
+              exit 1
+            fi
+          done
+          cp artifacts/hankweave-linux-x64/THIRD_PARTY_LICENSES LICENSE NOTICE release-assets/
 
           # Make them executable
           chmod +x release-assets/hankweave-*
@@ -313,3 +322,6 @@ jobs:
             release-assets/hankweave-darwin-x64
             release-assets/hankweave-darwin-arm64
             release-assets/hankweave-windows-x64.exe
+            release-assets/THIRD_PARTY_LICENSES
+            release-assets/LICENSE
+            release-assets/NOTICE

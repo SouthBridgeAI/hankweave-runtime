@@ -19,7 +19,7 @@ export function runJSONLSchemaTests(testDir: string) {
             const entry = JSON.parse(line);
 
             // Basic schema validation for Claude's JSONL format
-            // Claude logs don't have timestamp at top level, they have session_id
+            // Codon logs don't have timestamp at top level, they have session_id
             if (entry.type) {
               if (entry.type === "system" && entry.subtype && entry.session_id) _validLines++;
               else if (entry.type === "assistant" && entry.message && entry.session_id)

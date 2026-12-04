@@ -1,11 +1,13 @@
-#!/usr/bin/env bun
+// No shebang here: scripts/build.ts writes `#!/usr/bin/env node` onto the built file. A
+// `#!/usr/bin/env bun` line on this entry makes Bun's Node-target build emit the modules this
+// file imports twice when one of them is also reached through a dynamic import (two
+// GitMissingError classes, so `instanceof` fails). Run it from source as `bun server/index.ts`.
 
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { BasicTUI } from "./basic-tui.js";
-import { ClaudeAgentSDKManager } from "./claude-agent-sdk-manager.js";
 import { CleanupCommand } from "./cleanup-command.js";
 import { HELP_TEXT, parseCliArgs, showDeprecationWarnings } from "./cli-parser.js";
 import { ensureSchemaUrl, resolveSettings, validateHank } from "./config.js";
@@ -26,84 +28,29 @@ import {
   RuntimeLockHeldError,
   type RuntimeShutdownResult,
 } from "./hankweave-runtime.js";
+import {
+  applyEnvOverlay,
+  assertCodonRuntime,
+  buildEnvOverlay,
+  ompBinary,
+  pi,
+} from "./harness/index.js";
 import { modelHarnesses, readModelConfigs } from "./harnesses.js";
 import { initProject } from "./init-command.js";
 import { maintainJournal } from "./journal-command.js";
 import { Models } from "./llm/index.js";
 import { runPackCommand } from "./pack/pack-command.js";
-import { applyEnvOverlay, buildEnvOverlay } from "./pi-sdk-manager.js";
 import { LOCK_TAKEOVER_WAIT_MS } from "./runtime-lock.js";
 import { resolveStartupSource, type StartupSource, StartupSourceError } from "./startup-source.js";
-import {
-  getOrCreateClientId,
-  resolveTelemetryConfig,
-  showFirstRunNotice,
-  TelemetryCollector,
-  type TelemetryEventName,
-} from "./telemetry/index.js";
-import {
-  checkRegularFile,
-  getMetadata,
-  Logger,
-  renderStartupBanner,
-  renderStartupInfo,
-  type StartupInfo,
-} from "./utils.js";
+import { getMetadata, Logger, renderStartupBanner, renderStartupInfo } from "./utils.js";
 import { renderHankStructure } from "./validate-ascii.js";
 import { renderBudgetResolutionTable } from "./validate-budget.js";
 import { runValidation } from "./validate-command.js";
-import { runWelcomeWizard } from "./wizard/welcome-wizard.js";
 
-// -------------
-// Helper Functions
-// -------------
-
-/**
- * Read the raw telemetry section of hankweave.json in the given directory.
- *
- * Deliberately bypasses the validating loader: resolveSettings strips the
- * telemetry field (HankweaveConfig omits it), and telemetry must never block
- * startup on a broken config. Never throws — any problem (missing file,
- * non-regular file such as a FIFO that would block readFileSync, bad JSON)
- * yields undefined.
- */
-function readFileTelemetryConfig(dir: string): Parameters<typeof resolveTelemetryConfig>[0] {
-  try {
-    const runtimeConfigPath = path.join(dir, "hankweave.json");
-    if (checkRegularFile(runtimeConfigPath, { read: false })) {
-      return undefined;
-    }
-    const raw = JSON.parse(fs.readFileSync(runtimeConfigPath, "utf-8"));
-    return raw?.telemetry;
-  } catch {
-    // Silent fail - config is optional
-    return undefined;
-  }
-}
-
-/**
- * Fire-and-forget CLI telemetry event.
- * Used in early-exit paths (--init, --validate, --cleanup, --help)
- * where the full telemetry system isn't initialized.
- *
- * Reads hankweave.json from cwd to respect file-level telemetry opt-out,
- * matching the behavior of the full runtime path.
- */
-async function sendCliTelemetry(
-  event: TelemetryEventName,
-  properties: Record<string, unknown>,
-): Promise<void> {
-  try {
-    const telemetryConfig = resolveTelemetryConfig(readFileTelemetryConfig(process.cwd()));
-    if (!telemetryConfig.enabled) return;
-    const clientId = await getOrCreateClientId();
-    const collector = new TelemetryCollector(telemetryConfig, clientId, false);
-    await collector.trackCliEvent(event, properties);
-    await collector.shutdown();
-  } catch {
-    // Silent fail - CLI telemetry should never block
-  }
-}
+// A compiled Bun program that ran this file as Bun (BUN_BE_BUN: a host such as Langton's daemon)
+// leaves the switch set, where it would turn the next compiled program a codon starts (omp, a
+// tool) into Bun as well.
+delete process.env.BUN_BE_BUN;
 
 // -------------
 // Main Entry Point
@@ -159,17 +106,10 @@ function journalCliOptions(cliArgs: CliArgs) {
 
 async function runJournalCli(cliArgs: CliArgs): Promise<never> {
   const { executionDir, isRestore } = journalCliOptions(cliArgs);
-  const event = isRestore ? "cli_restore_journal" : "cli_diet_journal";
   try {
     await maintainJournal(executionDir, isRestore);
-    await sendCliTelemetry(event, {
-      success: true,
-    });
     process.exit(0);
   } catch (error) {
-    await sendCliTelemetry(event, {
-      success: false,
-    });
     console.error(
       `\nError: journal ${isRestore ? "restore" : "diet"} failed: ${(error as Error).message}`,
     );
@@ -180,10 +120,8 @@ async function runJournalCli(cliArgs: CliArgs): Promise<never> {
 async function runInitCli(): Promise<never> {
   try {
     await initProject(process.cwd());
-    await sendCliTelemetry("cli_init", { success: true });
     process.exit(0);
   } catch (error) {
-    await sendCliTelemetry("cli_init", { success: false });
     console.error(`\nInit failed: ${(error as Error).message}\n`);
     process.exit(1);
   }
@@ -196,17 +134,6 @@ async function attachToServer(cliArgs: CliArgs): Promise<void> {
   new BasicTUI({ port });
 }
 
-async function runWizardCli(): Promise<never> {
-  try {
-    await runWelcomeWizard();
-    await sendCliTelemetry("cli_init", { source: "wizard" });
-  } catch (error) {
-    // If the wizard fails for any reason, don't crash - fall through to normal help
-    console.error(`\nWizard error: ${(error as Error).message}\n`);
-  }
-  process.exit(0);
-}
-
 async function handleInformationalCommands(cliArgs: CliArgs): Promise<void> {
   // Handle version flag - print version and exit
   if (cliArgs.showVersion) {
@@ -217,9 +144,7 @@ async function handleInformationalCommands(cliArgs: CliArgs): Promise<void> {
   // Show deprecation warnings for old flags (before any other output)
   showDeprecationWarnings(cliArgs);
 
-  // ========== WELCOME WIZARD ==========
-  // Detect "bare bones" invocation: no args, no flags.
-  // This is the "I just heard about this and want to try it" entry point.
+  // Bare invocation (no args, no flags) prints the help text, same as --help.
   const isBareBones = [
     cliArgs.hankPath,
     cliArgs.configPath,
@@ -239,16 +164,11 @@ async function handleInformationalCommands(cliArgs: CliArgs): Promise<void> {
     cliArgs.dietJournalPath,
   ].every((value) => !value);
 
-  if (isBareBones) {
-    await runWizardCli();
-  }
-
   // Print startup banner
   renderStartupBanner();
 
-  if (cliArgs.help) {
+  if (cliArgs.help || isBareBones) {
     console.log(HELP_TEXT);
-    await sendCliTelemetry("cli_help", {});
     process.exit(0);
   }
 }
@@ -269,40 +189,6 @@ async function handleEarlyCommands(cliArgs: CliArgs): Promise<boolean> {
     return true;
   }
   return false;
-}
-
-/**
- * An error's stack frames without the "Name: message" header the stack
- * starts with: the message is already printed above it, and a multi-line
- * message (a hank validation report) would otherwise appear twice.
- */
-function stackFrames(error: Error): string {
-  const stack = error.stack ?? "";
-  const firstFrame = stack.search(/^\s+at /m);
-  return firstFrame === -1 ? "" : stack.slice(firstFrame);
-}
-
-function reportSdkFailure(error: unknown): never {
-  console.error(`\nError: ${(error as Error).message}\n`);
-  if (error instanceof Error && stackFrames(error)) {
-    console.error(`Stack: ${stackFrames(error)}`);
-  }
-  process.exit(1);
-}
-
-/** Cleanup and validation run no codon; replay runs no harness: none needs a Claude executable. */
-function needsClaudeSdk(cliArgs: CliArgs): boolean {
-  return !cliArgs.cleanup && !cliArgs.validate && !cliArgs.replayDir;
-}
-
-async function ensureClaudeSdk(cliArgs: CliArgs) {
-  if (!needsClaudeSdk(cliArgs)) return null;
-  try {
-    const sdkResult = await ClaudeAgentSDKManager.ensureSdkAvailable();
-    return { version: sdkResult.version, cached: sdkResult.cached };
-  } catch (error) {
-    reportSdkFailure(error);
-  }
 }
 
 function printValidationError(error: unknown): void {
@@ -348,17 +234,8 @@ async function runValidationCli(
       skipSchemaRewrite: hank.skipSchemaRewrite,
       resolvedBudget: resolvedConfig.budget,
     });
-    await sendCliTelemetry("cli_validate", {
-      success: true,
-      error_count: 0,
-      warning_count: 0,
-    });
     process.exit(0);
   } catch (error) {
-    await sendCliTelemetry("cli_validate", {
-      success: false,
-      error_count: 1,
-    });
     printValidationError(error);
     process.exit(1);
   }
@@ -429,28 +306,19 @@ async function prepareExecution(
   return planExecutionEnvironment(executionOptions(cliArgs, source, resolvedConfig, executionPath));
 }
 
-function displayExecutionStartup(
-  executionSetup: ExecutionSetup,
-  claudeSdkInfo: Awaited<ReturnType<typeof ensureClaudeSdk>>,
-): void {
+function displayExecutionStartup(executionSetup: ExecutionSetup): void {
   // Display grouped startup info
   const executionId = path.basename(executionSetup.executionPath);
-  const sdks: StartupInfo["sdks"] = [];
-  if (claudeSdkInfo) {
-    sdks.push({
-      name: "Claude",
-      version: claudeSdkInfo.version,
-      cached: claudeSdkInfo.cached,
-    });
-  }
-
+  const omp = ompBinary();
   renderStartupInfo({
     executionId,
     isResuming: executionSetup.isResuming,
     sourcePath: executionSetup.readOnlySourceDataPath,
     executionPath: executionSetup.executionPath,
     linkType: executionSetup.linkType,
-    sdks,
+    runtime: omp
+      ? { name: "omp", version: omp }
+      : { name: "pi", version: pi?.version ?? "not in this build" },
   });
 }
 
@@ -469,7 +337,6 @@ async function runCleanupCli(cliArgs: CliArgs, source: StartupSource): Promise<n
     const executionPath = await resolveCleanupTarget(cliArgs, source);
     if (!executionPath) {
       console.log("No execution directories found for this data source.");
-      await sendCliTelemetry("cli_cleanup", { success: true });
       process.exit(0);
     }
     const cleanup = new CleanupCommand({
@@ -479,10 +346,8 @@ async function runCleanupCli(cliArgs: CliArgs, source: StartupSource): Promise<n
     });
 
     const result = await cleanup.execute();
-    await sendCliTelemetry("cli_cleanup", { success: result.success });
     process.exit(result.success ? 0 : 1);
   } catch (error) {
-    await sendCliTelemetry("cli_cleanup", { success: false });
     console.error(`\nError: Cleanup failed: ${(error as Error).message}`);
     process.exit(1);
   }
@@ -491,9 +356,8 @@ async function runCleanupCli(cliArgs: CliArgs, source: StartupSource): Promise<n
 function stripUnsetEnvironment(): void {
   // Apply HANKWEAVE_*=unset to process.env BEFORE provider initialization.
   // This ensures sentinel providers (which use AI SDK in-process) don't inherit
-  // proxy URLs that break health checks. Child process stripping (in
-  // claude-agent-sdk-manager.ts and pi-sdk-manager.ts) still handles
-  // codon agents separately.
+  // values that break health checks. The codon env overlay (pi-sdk-manager.ts)
+  // still handles codon agents separately.
   for (const { name, value } of hankweaveEnvEntries()) {
     if (value !== HANKWEAVE_ENV_UNSET) continue;
     if (process.env[name]) {
@@ -659,57 +523,12 @@ function warnOutputConflicts(serverConfig: ReturnType<typeof createServerConfig>
   }
 }
 
-async function initializeRunTelemetry(context: RuntimeStartup, validationResult: ValidationResult) {
-  const { cliArgs, source, originalCwd } = context;
-  const { codons } = validationResult;
-  const headlessMode = Boolean(cliArgs.headless);
-  const startNew = Boolean(cliArgs.startNew);
-  const forceMode = Boolean(cliArgs.force);
-  const noWipe = Boolean(cliArgs.noWipe);
-  const dataSourcePath = cliArgs.dataPath || cliArgs.dataFlag;
-  const { inputSourceType } = source;
-  // Initialize telemetry (readFileTelemetryConfig bypasses resolveSettings,
-  // which strips the telemetry field)
-  const telemetryConfig = resolveTelemetryConfig(readFileTelemetryConfig(originalCwd));
-
-  // Show first-run notice (one-time, even if telemetry is disabled)
-  await showFirstRunNotice(telemetryConfig);
-
-  // Create telemetry collector
-  const clientId = await getOrCreateClientId();
-  const isCompiled = !import.meta.main; // Rough heuristic: compiled binaries don't have import.meta.main
-  const telemetryCollector = new TelemetryCollector(telemetryConfig, clientId, isCompiled);
-  telemetryCollector.setHankConfig(codons);
-  telemetryCollector.setProviders(validationResult.shimSelfTests);
-
-  // cli_run event (spec: fires when normal execution invoked, before run starts)
-  await telemetryCollector.trackCliEvent("cli_run", {
-    flags: {
-      headless: headlessMode,
-      start_new: startNew,
-      force: forceMode,
-      no_wipe: noWipe,
-      attach: false,
-      ignore_rig_failures: Boolean(cliArgs.ignoreRigFailures),
-    },
-    config_source: cliArgs.configPath ? "flag" : cliArgs.hankPath ? "positional" : "default",
-    has_data_path: !!dataSourcePath,
-    data_from_stdin: inputSourceType === "stdin",
-  });
-
-  return telemetryCollector;
-}
-
 async function launchRuntime(
   serverConfig: ReturnType<typeof createServerConfig>,
-  telemetryCollector: TelemetryCollector,
   lock: RuntimeLock,
 ): Promise<RuntimeShutdownResult> {
   const headlessMode = serverConfig.headless;
   const server = new HankweaveRuntime(serverConfig, lock);
-
-  // Wire telemetry into the runtime
-  server.setTelemetryCollector(telemetryCollector);
 
   const actualPort = await server.start();
 
@@ -735,6 +554,17 @@ async function launchRuntime(
   return server.waitForShutdown();
 }
 
+/**
+ * An error's stack frames without the "Name: message" header the stack
+ * starts with: the message is already printed above it, and a multi-line
+ * message (a hank validation report) would otherwise appear twice.
+ */
+function stackFrames(error: Error): string {
+  const stack = error.stack ?? "";
+  const firstFrame = stack.search(/^\s+at /m);
+  return firstFrame === -1 ? "" : stack.slice(firstFrame);
+}
+
 function printStartupErrorDetails(error: Error): void {
   const frames = stackFrames(error);
   if (frames) {
@@ -742,22 +572,6 @@ function printStartupErrorDetails(error: Error): void {
   }
   if ("cause" in error && error.cause) {
     console.error(`Cause: ${error.cause}`);
-  }
-}
-
-async function captureStartupFailure(error: unknown): Promise<void> {
-  // Capture startup failure in telemetry (covers the cli_run → run_started gap)
-  try {
-    const { captureError, flushErrorTracking } = await import("./telemetry/error-tracking.js");
-    const err = error instanceof Error ? error : new Error(String(error));
-    err.name = err.name || "StartupFailure";
-    captureError(err, {
-      runStatus: "startup_failed",
-      failureType: "startup_error",
-    });
-    await flushErrorTracking(2000);
-  } catch {
-    // Silent fail
   }
 }
 
@@ -776,28 +590,23 @@ async function startRuntime(context: RuntimeStartup): Promise<RuntimeShutdownRes
   const serverLogger = new Logger(path.join(executionSetup.executionPath, "model-validation.log"));
   Models.current().attachLogger(serverLogger);
 
-  try {
-    // Normal server mode - validate config
-    const validationResult = await validateHank({
-      configPath: absoluteConfigPath,
-      executionPath: executionSetup.executionPath,
-      logger: serverLogger,
-      modelOverride: resolvedConfig.model, // Use resolved model from all config layers
-      // Replay never contacts a provider — don't require harness credentials.
-      skipSelfTests: !!resolvedConfig.replayDir,
-      budgetPolicy: resolvedConfig.budget,
-    });
+  // Normal server mode - validate config
+  const validationResult = await validateHank({
+    configPath: absoluteConfigPath,
+    executionPath: executionSetup.executionPath,
+    logger: serverLogger,
+    modelOverride: resolvedConfig.model, // Use resolved model from all config layers
+    // Replay never contacts a provider — don't require harness credentials.
+    skipSelfTests: !!resolvedConfig.replayDir,
+    budgetPolicy: resolvedConfig.budget,
+  });
 
-    displayValidatedHank(validationResult, absoluteConfigPath, resolvedConfig);
-    const serverConfig = createServerConfig(context, validationResult);
-    warnOutputConflicts(serverConfig);
-    const telemetryCollector = await initializeRunTelemetry(context, validationResult);
-    return await launchRuntime(serverConfig, telemetryCollector, context.lock);
-  } catch (error) {
-    // The CLI boundary prints once, after main's finally blocks release ownership.
-    await captureStartupFailure(error);
-    throw error;
-  }
+  displayValidatedHank(validationResult, absoluteConfigPath, resolvedConfig);
+  const serverConfig = createServerConfig(context, validationResult);
+  warnOutputConflicts(serverConfig);
+  // Failures propagate to the CLI boundary, which prints once after main's
+  // finally blocks release ownership.
+  return await launchRuntime(serverConfig, context.lock);
 }
 
 /**
@@ -828,6 +637,11 @@ async function acquireRuntimeLock(executionPath: string): Promise<RuntimeLock> {
   }
 }
 
+/** Replay and cleanup run no model: they only parse the hank. */
+function parsesOnly(cliArgs: CliArgs): boolean {
+  return !!cliArgs.replayDir || !!cliArgs.cleanup;
+}
+
 /**
  * Check every model before any config parsing (spec 72): the harness that
  * would run it confirms it first, then the catalog prices it. Settings
@@ -836,7 +650,9 @@ async function acquireRuntimeLock(executionPath: string): Promise<RuntimeLock> {
  * the recorded run saw, and cleanup never runs a model.
  */
 async function loadModels(cliArgs: CliArgs, source: StartupSource): Promise<void> {
-  const parseOnly = !!cliArgs.replayDir || !!cliArgs.cleanup;
+  const parseOnly = parsesOnly(cliArgs);
+  // A build without pi runs codons only on omp: say so before checking a model it can't.
+  if (!parseOnly) assertCodonRuntime();
   const models = await Models.load({
     raw: readModelConfigs(source.hank.configPath),
     cliModel: cliArgs.model,
@@ -861,7 +677,6 @@ async function main() {
   // environment as it is.
   if (!cliArgs.validate && !cliArgs.cleanup) stripUnsetEnvironment();
 
-  const claudeSdkInfo = await ensureClaudeSdk(cliArgs);
   const originalCwd = process.cwd();
   const source = await resolveSource(cliArgs, originalCwd);
   await loadModels(cliArgs, source);
@@ -894,7 +709,7 @@ async function main() {
         skipSchemaRewrite: source.hank.skipSchemaRewrite,
       });
       const executionSetup = await setupExecutionEnvironment(plan);
-      displayExecutionStartup(executionSetup, claudeSdkInfo);
+      displayExecutionStartup(executionSetup);
       process.chdir(executionSetup.executionPath);
       result = await startRuntime({
         lock,
@@ -922,39 +737,15 @@ async function main() {
   process.exit(result.exitCode);
 }
 
-// Global unhandled error capture for telemetry.
-// NOTE: PostHog's enableExceptionAutocapture (set in telemetry-client.ts) also
-// captures these with full stack traces. These handlers serve as a fallback for
-// the window before PostHog is initialized (startup errors) and add hankweave-
-// specific context (runStatus, failureType) that autocapture doesn't include.
-process.on("uncaughtException", (error) => {
-  try {
-    const { captureError } = require("./telemetry/error-tracking.js");
-    captureError(error, {
-      runStatus: "crashed",
-      failureType: "uncaught_exception",
-    });
-  } catch {
-    // Silent fail
-  }
-});
-
-process.on("unhandledRejection", (reason) => {
-  try {
-    const { captureError } = require("./telemetry/error-tracking.js");
-    const err = reason instanceof Error ? reason : new Error(String(reason));
-    err.name = err.name || "UnhandledRejection";
-    captureError(err, {
-      runStatus: "crashed",
-      failureType: "unhandled_rejection",
-    });
-  } catch {
-    // Silent fail
-  }
-});
-
-// Run main if this is the main module
-if (import.meta.main) {
+// Run main if this is the main module. A compiled Windows .exe reports
+// import.meta.main false (oven-sh/bun#48689: Bun compares import.meta.path,
+// written with `\`, to Bun.main, written with `/`), so compare them ourselves
+// with the separators made alike.
+const isEntry =
+  import.meta.main ||
+  (typeof Bun !== "undefined" &&
+    import.meta.path.replaceAll("\\", "/") === Bun.main.replaceAll("\\", "/"));
+if (isEntry) {
   try {
     await main();
   } catch (error) {

@@ -225,34 +225,24 @@ export function runDualIdSystemTests(testState: TestState) {
   });
 
   test("info events about codon starting appear before codon.started", () => {
-    // For each codon, find the pair of events
-    ["codon-1", "codon-2", "codon-3"].forEach((codonId) => {
+    for (const codonId of ["codon-1", "codon-2", "codon-3"]) {
       const codonStarted = testState.events.find(
-        (e) => e.type === "codon.started" && e.data.codonId === codonId,
+        (e): e is CodonStartedEvent => e.type === "codon.started" && e.data.codonId === codonId,
       );
+      if (!codonStarted) throw new Error(`Missing codon.started event for ${codonId}`);
 
-      if (codonStarted?.type === "codon.started") {
-        const sessionId = codonStarted.data.sessionId;
+      const infoIndex = testState.events.findIndex(
+        (e) =>
+          e.type === "info" &&
+          e.data.message ===
+            `Started codon ${codonId} with session ID: ${codonStarted.data.sessionId}`,
+      );
+      expect(infoIndex).toBeGreaterThanOrEqual(0);
 
-        // Find the corresponding info event for this specific codon
-        const infoEvent = testState.events.find(
-          (e) =>
-            e.type === "info" &&
-            e.data.message === `Started codon ${codonId} with session ID: ${sessionId}`,
-        );
-
-        expect(infoEvent).toBeDefined();
-
-        if (infoEvent) {
-          // Info event should come before or at same time as codon.started
-          const infoIndex = testState.events.indexOf(infoEvent);
-          const codonIndex = testState.events.indexOf(codonStarted);
-
-          // They should be close together (within a few events)
-          expect(Math.abs(codonIndex - infoIndex)).toBeLessThanOrEqual(2);
-        }
-      }
-    });
+      // State transitions may land between these events while their saves
+      // finish. The contract is ordering, not a fixed distance in the stream.
+      expect(infoIndex).toBeLessThan(testState.events.indexOf(codonStarted));
+    }
   });
 
   test("state snapshots no longer include codonExecutionId", () => {

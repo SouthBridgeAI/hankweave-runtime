@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
-import { ClaudeLogParser } from "../../server/claude-log-parser";
+import { CodonLogParser } from "../../server/harness/codon-log-parser";
 import { EventId } from "../../server/types/branded-types";
-import type { ToolResultContent, UserMessage } from "../../server/types/claude-session-schema";
+import type { ToolResultContent, UserMessage } from "../../server/types/codon-log-schema";
 import type { ToolResultEvent } from "../../server/types/types";
 
 describe("Tool Result Tracking", () => {
@@ -106,7 +106,7 @@ describe("Tool Result Tracking", () => {
     test("should parse tool results from user messages", async () => {
       const userMessages: UserMessage[] = [];
 
-      const parser = new ClaudeLogParser({
+      const parser = new CodonLogParser({
         logPath,
         codonId: "test-codon",
         parsingInterval: 50,
@@ -156,7 +156,7 @@ describe("Tool Result Tracking", () => {
       const userMessages: UserMessage[] = [];
       const arrayLogPath = path.join(testDir, "array-tool-results.jsonl");
 
-      const parser = new ClaudeLogParser({
+      const parser = new CodonLogParser({
         logPath: arrayLogPath,
         codonId: "test-codon",
         parsingInterval: 50,
@@ -207,7 +207,7 @@ describe("Tool Result Tracking", () => {
     test("should handle error tool results", async () => {
       const userMessages: UserMessage[] = [];
 
-      const parser = new ClaudeLogParser({
+      const parser = new CodonLogParser({
         logPath,
         codonId: "test-codon",
         parsingInterval: 50,

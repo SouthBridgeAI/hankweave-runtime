@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
-  classifyApiErrorText,
   resolveFailureAction,
   synthesizeMissingFailureReason,
 } from "../../server/error-classification.js";
+import { classifyApiErrorText } from "../../server/harness/failure-classification.js";
 
 describe("classifyApiErrorText", () => {
   describe("transient errors are retriable", () => {
@@ -214,69 +214,20 @@ describe("classifyApiErrorText", () => {
   });
 });
 
-describe("classifyApiErrorText session-established gating", () => {
-  test("unrecognized text + sessionEstablished:false -> non-retriable (local setup)", () => {
-    const reason = classifyApiErrorText("spawn /bad/path/claude ENOENT", {
-      sessionEstablished: false,
-    });
-    expect(reason).toMatchObject({ type: "api-error", retriable: false });
-    expect(reason.message).toContain("no session established");
-  });
-
-  test("unrecognized text defaults to retriable when no opts (sessionEstablished defaults true)", () => {
+describe("classifyApiErrorText default verdict", () => {
+  test("unrecognized text is retriable (bounded by maxAttempts)", () => {
     expect(classifyApiErrorText("spawn /bad/path/claude ENOENT")).toMatchObject({
+      type: "api-error",
       retriable: true,
     });
   });
 
-  test("unrecognized text + sessionEstablished:true -> retriable (live conversation)", () => {
+  test("transport failures at codon start are transient", () => {
+    // A network outage before the first message is not a local setup failure.
     expect(
-      classifyApiErrorText("Claude Code process exited with code 1", {
-        sessionEstablished: true,
-      }),
+      classifyApiErrorText("Unable to connect. Is the computer able to access the url?"),
     ).toMatchObject({ retriable: true });
-  });
-
-  test("known transient patterns stay retriable even when no session established", () => {
-    // The gate only flips the UNKNOWN fallback. High-confidence transient signals
-    // (server 5xx, socket/transport, 429) remain retriable regardless.
-    expect(
-      classifyApiErrorText("API Error: 500 Internal Server Error", {
-        sessionEstablished: false,
-      }),
-    ).toMatchObject({ retriable: true });
-    expect(
-      classifyApiErrorText("API Error: The socket connection was closed unexpectedly", {
-        sessionEstablished: false,
-      }),
-    ).toMatchObject({ retriable: true });
-    expect(
-      classifyApiErrorText("API Error: 429 Too Many Requests", {
-        sessionEstablished: false,
-      }),
-    ).toMatchObject({ retriable: true });
-    // A network outage at codon start fails BEFORE the session establishes.
-    // Connection failures are transient regardless of session state — without
-    // an explicit transport match, these would fall to the gated unknown
-    // bucket and be classified permanent, silently bypassing onFailure:"retry".
-    expect(
-      classifyApiErrorText("Unable to connect. Is the computer able to access the url?", {
-        sessionEstablished: false,
-      }),
-    ).toMatchObject({ retriable: true });
-    expect(
-      classifyApiErrorText("TypeError: fetch failed", {
-        sessionEstablished: false,
-      }),
-    ).toMatchObject({ retriable: true });
-  });
-
-  test("known permanent patterns stay non-retriable regardless of session signal", () => {
-    expect(
-      classifyApiErrorText("Credit balance is too low", {
-        sessionEstablished: true,
-      }),
-    ).toMatchObject({ retriable: false });
+    expect(classifyApiErrorText("TypeError: fetch failed")).toMatchObject({ retriable: true });
   });
 });
 
@@ -509,7 +460,7 @@ describe("classifyApiErrorText — AWS Bedrock failures are permanent with remed
 
   for (const { name, text, remedyMentions } of cases) {
     test(`${name} → non-retriable with actionable message`, () => {
-      const result = classifyApiErrorText(text, { sessionEstablished: true });
+      const result = classifyApiErrorText(text);
       expect(result.retriable).toBe(false);
       expect(result.type).toBe("api-error");
       expect(result.message).toContain(remedyMentions);
@@ -519,7 +470,6 @@ describe("classifyApiErrorText — AWS Bedrock failures are permanent with remed
   test("a 'timed out' error mentioning bedrock still classifies as timeout, not permanent", () => {
     const result = classifyApiErrorText(
       "Request to bedrock-runtime.us-east-1.amazonaws.com timed out after 60 seconds",
-      { sessionEstablished: true },
     );
     expect(result.type).toBe("timeout");
     expect(result.retriable).toBe(true);
@@ -528,7 +478,6 @@ describe("classifyApiErrorText — AWS Bedrock failures are permanent with remed
   test("Bedrock ThrottlingException stays transient (rate limiting, not auth)", () => {
     const result = classifyApiErrorText(
       "ThrottlingException: Too many requests, please wait before trying again.",
-      { sessionEstablished: true },
     );
     expect(result.retriable).toBe(true);
   });
@@ -548,16 +497,14 @@ describe("classifyApiErrorText — AWS Bedrock failures are permanent with remed
       "x-stainless-timeout:600",
       "'",
     ].join("\n");
-    const result = classifyApiErrorText(text, { sessionEstablished: true });
+    const result = classifyApiErrorText(text);
     expect(result.retriable).toBe(false);
     expect(result.type).toBe("api-error");
     expect(result.message).toContain("AWS_SECRET_ACCESS_KEY");
   });
 
   test("pi's bare Validation error prefix is a permanent invalid request (DeepSeek-R1 no tool use)", () => {
-    const result = classifyApiErrorText("Validation error: This model doesn't support tool use.", {
-      sessionEstablished: true,
-    });
+    const result = classifyApiErrorText("Validation error: This model doesn't support tool use.");
     expect(result.retriable).toBe(false);
     expect(result.type).toBe("api-error");
     expect(result.message).toContain("invalid request");
@@ -566,7 +513,6 @@ describe("classifyApiErrorText — AWS Bedrock failures are permanent with remed
   test("ValidationException without a 400 in the text is a permanent invalid request", () => {
     const result = classifyApiErrorText(
       "ValidationException: The value at inferenceConfig.maxTokens is invalid.",
-      { sessionEstablished: true },
     );
     expect(result.retriable).toBe(false);
     expect(result.type).toBe("api-error");

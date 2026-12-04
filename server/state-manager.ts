@@ -216,16 +216,22 @@ export class StateManager extends TypedEventEmitter<StateManagerEvents> implemen
     source: "primary" | "backup",
   ): void {
     // Continuation runs reuse this plan verbatim (no re-validation), so codons
-    // persisted by a pre-upgrade version with providerId google/openai/opencode
-    // must be migrated to the pi passthrough or CodonRunner refuses them.
+    // persisted by a pre-upgrade version with a retired provider encoding
+    // must be migrated to the real provider identity. Explicit harnessOverride
+    // choices are preserved; already-normalized models need no migration.
     for (const entry of parsedState.executionPlan) {
       const normalized = normalizeLegacyProviderModelInfo(entry.codon.model);
       if (normalized !== entry.codon.model) {
-        this.logger.log(
-          `Migrated legacy provider model for codon ${entry.codonId}: ` +
-            `${entry.codon.model.providerId}/${entry.codon.model.modelId} -> ` +
-            `${normalized.providerId}/${normalized.modelId}`,
-        );
+        if (
+          normalized.providerId !== entry.codon.model.providerId ||
+          normalized.modelId !== entry.codon.model.modelId
+        ) {
+          this.logger.log(
+            `Migrated legacy provider model for codon ${entry.codonId}: ` +
+              `${entry.codon.model.providerId}/${entry.codon.model.modelId} -> ` +
+              `${normalized.providerId}/${normalized.modelId}`,
+          );
+        }
         entry.codon.model = normalized;
       }
     }

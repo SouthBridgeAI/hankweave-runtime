@@ -1305,7 +1305,7 @@ describe("Comprehensive Rollback E2E Test", () => {
                 let actualLogPath = logPath;
                 if (!fs.existsSync(logPath)) {
                   const runDir = path.dirname(logPath);
-                  const oldPattern = path.join(runDir, `codon-${codon.codonId}-claude.log`);
+                  const oldPattern = path.join(runDir, `codon-${codon.codonId}-codon.log`);
                   if (fs.existsSync(oldPattern)) {
                     actualLogPath = oldPattern;
                   } else {

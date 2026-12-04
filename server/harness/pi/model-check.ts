@@ -5,16 +5,16 @@ import type {
   HarnessRow,
   ModelInfo,
 } from "../../llm/index.js";
+import { PI_HARNESS } from "../../provider-ids.js";
+import type { Logger } from "../../utils.js";
 import {
   createPiModelRuntime,
   injectPiModel,
   startPiCatalogRefresh,
   storeModels,
-} from "../../pi-model-catalog.js";
-import { checkPiModel, PI_VERSION } from "../../pi-sdk-manager.js";
-import { PI_HARNESS } from "../../provider-ids.js";
-import type { Logger } from "../../utils.js";
+} from "./model-catalog.js";
 import { baseModelId, piProviders, piUserModels, piVendoredModels, runsOnPi } from "./routing.js";
+import { checkPiModel } from "./sdk-manager.js";
 
 /** The fields of a pi model row parse mode uses; rows are read defensively. */
 interface PiRow {
@@ -145,14 +145,6 @@ export class PiModelCheck implements HarnessModelCheck {
     } catch (error) {
       return { ok: false, reason: error instanceof Error ? error.message : String(error) };
     }
-  }
-
-  // fallow-ignore-next-line unused-class-member -- called through HarnessModelCheck
-  info() {
-    return {
-      shim: { name: "pi-sdk-manager", version: PI_VERSION },
-      agent: { name: "pi-coding-agent", version: PI_VERSION },
-    };
   }
 
   // fallow-ignore-next-line unused-class-member -- called through HarnessModelCheck

@@ -12,7 +12,7 @@ export function runLogOrderingTests(testDir: string) {
     if (!runFolder) return;
 
     ["codon-1", "codon-2", "codon-3"].forEach((codonId) => {
-      const logPath = path.join(runFolder, `${codonId}-claude.log`);
+      const logPath = path.join(runFolder, `${codonId}-codon.log`);
       if (!fs.existsSync(logPath)) return;
 
       const entries = parseJSONL(fs.readFileSync(logPath, "utf-8"));
@@ -56,9 +56,9 @@ export function runLogOrderingTests(testDir: string) {
 
     if (!runFolder) return;
 
-    // Check for stderr entries in Claude logs
+    // Check for stderr entries in codon logs
     ["codon-1", "codon-2", "codon-3"].forEach((codonId) => {
-      const logPath = path.join(runFolder, `${codonId}-claude.log`);
+      const logPath = path.join(runFolder, `${codonId}-codon.log`);
       if (fs.existsSync(logPath)) {
         const content = fs.readFileSync(logPath, "utf-8");
         // Look for stderr entries (if any errors occurred)

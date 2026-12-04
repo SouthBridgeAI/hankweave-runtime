@@ -23,13 +23,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { generateText, type LanguageModel, type LanguageModelUsage, tool } from "ai";
 import { z } from "zod";
+import { selectHarness } from "../server/harness/index";
 import type { ModelInfo, PricedUsage, UsageTokens } from "../server/llm/index";
 import { priceUsage } from "../server/llm/index";
 import { CatalogIndex } from "../server/llm/internal/catalog-index";
 import { loadBundledLayer, ModelCatalogStore } from "../server/llm/internal/catalog-store";
 import { type ModelOverlay, modelOverlaySchema } from "../server/llm/internal/overlay";
 import { writeFileAtomic } from "../server/model-catalog-settings";
-import { type Harness, selectHarness } from "../server/provider-ids";
+import type { Harness } from "../server/provider-ids";
 import {
   isProbeableProvider,
   type ProbeOutcome,

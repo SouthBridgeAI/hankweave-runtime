@@ -7,12 +7,14 @@
  * 1. Bundles server/index.ts and all dependencies (main CLI)
  * 2. Builds public export entry points (schemas, types) for library consumers
  * 3. Generates .d.ts declaration files for the exports
+ * 4. Writes dist/THIRD_PARTY_LICENSES for the packages both bundles inlined
  */
 
 import { existsSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { buildCli } from "./build-cli.js";
+import { writeThirdPartyLicenses } from "./third-party-licenses.js";
 
 const distDir = join(import.meta.dir, "..", "dist");
 const outfile = join(distDir, "index.js");
@@ -36,6 +38,16 @@ async function build() {
     for (const log of result.logs) {
       console.error(log);
     }
+    process.exit(1);
+  }
+
+  // A module the bundle carries twice has two of each of its classes (so `instanceof`
+  // fails across them) and two of its module state. Bun did this in 0.14.0 (see
+  // server/index.ts's first lines); its source map names such a module twice.
+  const { sources } = (await Bun.file(`${outfile}.map`).json()) as { sources: string[] };
+  const twice = [...new Set(sources.filter((source, i) => sources.indexOf(source) !== i))];
+  if (twice.length > 0) {
+    console.error(`❌ The bundle carries ${twice.length} modules twice:\n  ${twice.join("\n  ")}`);
     process.exit(1);
   }
 
@@ -70,6 +82,7 @@ async function build() {
     format: "esm",
     minify: false,
     splitting: true,
+    metafile: true,
     external: [
       "zod",
       // Don't bundle anything — let consumers resolve deps
@@ -105,6 +118,15 @@ async function build() {
   // We need dist/exports/schemas.d.ts and dist/exports/types.d.ts to exist
   // alongside the built JS files.
   console.log("✅ Type declarations generated");
+
+  // What the two bundles inlined, with each package's licence and notices.
+  const licensesFile = join(distDir, "THIRD_PARTY_LICENSES");
+  const licensed = await writeThirdPartyLicenses(
+    licensesFile,
+    [result.metafile, exportsResult.metafile],
+    { build: "the hankweave npm package (dist/)" },
+  );
+  console.log(`📜 ${licensesFile}: ${licensed} third-party packages`);
 
   console.log("\n✅ Build complete!");
   console.log(`📁 CLI bundle: ${outfile}`);

@@ -33,6 +33,13 @@ function run(command: string, timeout: number, cwd?: string) {
   });
 }
 
+/**
+ * The hankweave-trace release a traced run fetches with npx/bunx. Pinned, so a run never
+ * executes whatever was published last; raise it with each hankweave-trace release.
+ * HANKWEAVE_TRACE_BINARY replaces the whole command (a local build, a wrapper).
+ */
+const HANKWEAVE_TRACE = "hankweave-trace@0.0.7";
+
 /** Check configuration at startup; prepare under ownership, then upload after release. */
 export async function registerTraceUpload(
   executionPath: string,
@@ -40,7 +47,7 @@ export async function registerTraceUpload(
 ): Promise<PrepareTraceUpload> {
   const binary =
     process.env.HANKWEAVE_TRACE_BINARY ||
-    (detectRuntime() === "bun" ? "bunx hankweave-trace" : "npx hankweave-trace");
+    `${detectRuntime() === "bun" ? "bunx" : "npx"} ${HANKWEAVE_TRACE}`;
   const log = (message: string, level: "info" | "error" = "info") => {
     if (level === "error") console.error(message);
     else console.log(message);

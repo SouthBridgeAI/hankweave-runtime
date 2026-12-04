@@ -144,19 +144,19 @@ export interface InitializingCodon extends BaseCodon {
   rigSetupCheckpoint?: string;
 
   /**
-   * Claude process ID for monitoring/cleanup.
-   *
-   * Used by: Process manager to kill on skip/shutdown
-   * Edge case: Process might already be dead
+   * Pid of the process that executed the codon. The session runs embedded in
+   * the server, so this is the server's own pid; nothing kills by it. The
+   * `claude` prefix is historical — the field is persisted in state.json and
+   * publicly exported, so it keeps its name.
    */
   claudePid: number;
 
   /**
-   * Path to Claude's JSONL log file.
+   * Path to the codon's JSONL log file (the codon log schema).
    * Relative to .hankweave directory.
-   * Example: "runs/1234-abc/codon-research-claude.log"
+   * Example: "runs/1234-abc/codon-research-codon.log"
    *
-   * Used by: Log parser, debugging, cleanup
+   * Used by: Log parser, replay, debugging, cleanup
    */
   claudeLogPath: string;
 
@@ -193,8 +193,8 @@ export interface RunningCodon extends BaseCodon {
   claudePid: number;
 
   /**
-   * Claude's session UUID from init message.
-   * Required for continuation in later codons.
+   * The runner's session id from the init message (pi's session id).
+   * Required for continuation in later codons. Historical name, persisted.
    *
    * Used by: Continue functionality, logs correlation
    */
@@ -319,7 +319,7 @@ export interface CompletedCodon extends BaseCodon {
    */
   endTime: string;
 
-  // Claude integration details
+  // Runner session details (historical `claude` names; persisted)
   claudeSessionId: SessionId;
   claudeLogPath: string;
   previousSessionId?: SessionId;
@@ -403,7 +403,7 @@ export interface FailedCodon extends BaseCodon {
    */
   failedDuring: "preparing" | "starting" | "initializing" | "running" | "completing-sentinels";
 
-  // Claude info - only set if we got that far
+  // Runner info (historical `claude` names) - only set if we got that far
   claudePid?: number;
   claudeSessionId?: SessionId;
   claudeLogPath?: string;
@@ -477,7 +477,7 @@ export interface SkippedCodon extends BaseCodon {
    */
   skippedDuring: "preparing" | "starting" | "initializing" | "running";
 
-  // Claude info - only set if we got that far
+  // Runner info (historical `claude` names) - only set if we got that far
   claudePid?: number;
   claudeSessionId?: SessionId;
   claudeLogPath?: string;
@@ -947,7 +947,7 @@ export type StateTransition =
    * Assistant message count update.
    * Incremented when Claude sends a message.
    *
-   * Triggered by: Assistant messages in Claude logs
+   * Triggered by: Assistant messages in codon logs
    * State changes:
    * - Increments assistantMessageCount (if running/completing)
    */
@@ -1251,7 +1251,7 @@ export interface StateManager {
    *
    * Options:
    * - Start fresh (data loss)
-   * - Rebuild from Claude logs (deprecated)
+   * - Rebuild from codon logs (deprecated)
    *
    * @returns Recovery results
    */

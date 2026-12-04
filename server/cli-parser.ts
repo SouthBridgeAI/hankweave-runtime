@@ -10,7 +10,15 @@ export function showDeprecationWarnings(args: ParsedCliArgs): void {
   if (args.ignoreDataMismatch) {
     console.warn(`⚠️  --ignore-data-mismatch is deprecated. Use --force instead.`);
   }
+  for (const flag of args.removedProxyFlags ?? []) {
+    console.warn(
+      `⚠️  ${flag} is deprecated and ignored (Hankweave no longer runs an LLM proxy). Remove it; Hankweave 0.15 will reject it.`,
+    );
+  }
 }
+
+/** The LLM proxy's flags, gone with the proxy in 0.14: accepted and ignored until 0.15 rejects them. */
+const REMOVED_PROXY_FLAGS = ["--proxy", "--without-proxy", "--anthropic-base-url"] as const;
 
 /**
  * Flags that take a value (support both --flag=value and --flag value)
@@ -21,7 +29,6 @@ const VALUE_FLAGS = new Set([
   "--data",
   "--execution",
   "-e",
-  "--anthropic-base-url",
   "--port",
   "-p",
   "--model",
@@ -37,6 +44,7 @@ const VALUE_FLAGS = new Set([
   "--max-time",
   "--restore-journal",
   "--diet-journal",
+  "--anthropic-base-url", // Deprecated and ignored: the LLM proxy is gone
 ]);
 
 /**
@@ -55,8 +63,6 @@ const BOOLEAN_FLAGS = new Set([
   "--new",
   "-n",
   "--copy",
-  "--proxy",
-  "--without-proxy",
   "--init",
   "--help",
   "-h",
@@ -68,6 +74,8 @@ const BOOLEAN_FLAGS = new Set([
   "--attach",
   "--ignore-data-mismatch", // Deprecated: use --force instead
   "--overwrite-output",
+  "--proxy", // Deprecated and ignored: the LLM proxy is gone
+  "--without-proxy", // Deprecated and ignored: the LLM proxy is gone
 ]);
 
 /**
@@ -129,10 +137,7 @@ Server:
   -p, --port <port>         WebSocket server port (default: auto-select free port)
   --headless                Run without TUI (for CI/CD and scripts)
   --no-autostart            Don't automatically start codons
-  --proxy                   Enable the LLM proxy server (disabled by default)
-  --without-proxy           Disable the LLM proxy (this is the default)
-  --anthropic-base-url <url>  Custom Anthropic API base URL
-  --idle-timeout <seconds>  Idle timeout for WebSocket and proxy servers (0-255, 0 disables, default: 0)
+  --idle-timeout <seconds>  Idle timeout for the WebSocket server (0-255, 0 disables, default: 0)
   --shim-idle-timeout <seconds>   Harness idle timeout in seconds (default: 120, per-codon)
 
 Other:
@@ -145,6 +150,8 @@ Other:
   --ignore-rig-failures     Ignore rig setup failures
   --attach                  Connect TUI to an already-running server (read-only mode)
   --ignore-data-mismatch    [Deprecated] Use --force instead
+  --proxy, --without-proxy  [Deprecated] Ignored: the LLM proxy is gone (0.15 rejects them)
+  --anthropic-base-url <url>  [Deprecated] Ignored: the LLM proxy is gone (0.15 rejects it)
   -h, --help                Show this help
   --version                 Show version
 
@@ -155,7 +162,7 @@ Execution Safety:
   - Tier 3: Non-empty directories show warning and prompt for confirmation
 
 Examples:
-  hankweave                           Run with hank.json in current directory
+  hankweave hank.json ./data          Run hank.json on the files in ./data
   hankweave ./my-project              Run project, resume if possible
   hankweave ./my-project -n           Start fresh execution (--new)
   hankweave -e ./my-exec              Use specific execution directory
@@ -164,6 +171,8 @@ Examples:
 
 Outputs are stored in the agent workspace (~/.hankweave-executions/{id}/agentRoot) by default.
 Use --output to copy them elsewhere.
+
+Docs: https://hankweave.southbridge.ai
 `;
 
 /**
@@ -224,6 +233,7 @@ export interface ParsedCliArgs extends Omit<Partial<HankweaveConfig>, "version">
   ignoreRigFailures?: boolean; // --ignore-rig-failures
   attach?: boolean; // --attach
   ignoreDataMismatch?: boolean; // --ignore-data-mismatch (deprecated, use --force)
+  removedProxyFlags?: string[]; // --proxy, --without-proxy, --anthropic-base-url (deprecated, ignored)
   overwriteOutput?: boolean; // --overwrite-output
   replayDir?: string; // --replay <path> - replay from an execution directory dump
   restoreJournalPath?: string; // --restore-journal <executionPath> - rebuild a dieted event journal
@@ -337,12 +347,6 @@ export function parseCliArgs(args: string[]): ParsedCliArgs {
     result.model = modelArg;
   }
 
-  // Parse anthropicBaseUrl
-  const baseUrlArg = getFlagValue(args, "--anthropic-base-url");
-  if (baseUrlArg) {
-    result.anthropicBaseUrl = baseUrlArg;
-  }
-
   // Parse autostart (inverse of --no-autostart)
   if (args.includes("--no-autostart")) {
     result.autostart = false;
@@ -351,15 +355,6 @@ export function parseCliArgs(args: string[]): ParsedCliArgs {
   // Parse ignoreRigFailures (only set when flag is present)
   if (args.includes("--ignore-rig-failures")) {
     result.ignoreRigFailures = true;
-  }
-
-  // Parse proxy flags (proxy is OFF by default)
-  if (args.includes("--proxy")) {
-    result.withoutProxy = false; // Enable proxy
-  }
-  // Keep --without-proxy for backward compatibility (now redundant since proxy is off by default)
-  if (args.includes("--without-proxy")) {
-    result.withoutProxy = true;
   }
 
   // Parse idleTimeout (strict integer; 0 is valid and disables the timeout)
@@ -433,6 +428,12 @@ export function parseCliArgs(args: string[]): ParsedCliArgs {
   result.attach = args.includes("--attach");
   result.ignoreDataMismatch = args.includes("--ignore-data-mismatch");
   result.overwriteOutput = args.includes("--overwrite-output");
+  const removedProxyFlags = REMOVED_PROXY_FLAGS.filter((flag) =>
+    args.some((arg) => arg === flag || arg.startsWith(`${flag}=`)),
+  );
+  if (removedProxyFlags.length > 0) {
+    result.removedProxyFlags = removedProxyFlags;
+  }
 
   return result;
 }

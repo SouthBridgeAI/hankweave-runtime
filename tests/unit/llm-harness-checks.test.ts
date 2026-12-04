@@ -4,9 +4,15 @@ import os from "node:os";
 import path from "node:path";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { hankFileSchema } from "../../server/config.js";
-import { ClaudeModelCheck } from "../../server/harness/claude/model-check.js";
+import {
+  createPiModelRuntime,
+  freezePiModelsStore,
+  refreshPiProvider,
+  storeModels,
+} from "../../server/harness/pi/model-catalog.js";
 import { PiModelCheck } from "../../server/harness/pi/model-check.js";
 import { userModelsJsonPath } from "../../server/harness/pi/routing.js";
+import { checkPiModel, lookupPiModel } from "../../server/harness/pi/sdk-manager.js";
 import { modelHarnesses } from "../../server/harnesses.js";
 import {
   type HarnessCheckOptions,
@@ -20,13 +26,6 @@ import {
   type RawModelConfigs,
 } from "../../server/llm/index.js";
 import { recordConfiguredNoOnlineModelChecks } from "../../server/model-catalog-settings.js";
-import {
-  createPiModelRuntime,
-  freezePiModelsStore,
-  refreshPiProvider,
-  storeModels,
-} from "../../server/pi-model-catalog.js";
-import { checkPiModel, lookupPiModel } from "../../server/pi-sdk-manager.js";
 import { AiSdkModelCheck } from "../../server/sentinels/model-check.js";
 import { Logger } from "../../server/utils.js";
 import { captureEnv, restoreEnv } from "../utils/env-test-helpers.js";
@@ -673,66 +672,6 @@ describe("message texts", () => {
     expect(requests).toEqual([]);
   });
 
-  it("C, Claude keyless: says Anthropic could not be asked, without asking", async () => {
-    process.env.HW_INTERNAL_CLAUDE_LEGACY_AUTH = "1";
-
-    const result = failedCheck(
-      await new ClaudeModelCheck().check(
-        "anthropic",
-        "claude-sonnet-99",
-        { PATH: process.env.PATH },
-        checkOptions({ network: true }),
-      ),
-    );
-
-    expect(result).toMatchObject({
-      kind: "unknown-model",
-      message:
-        "Could not ask Anthropic about 'anthropic/claude-sonnet-99' (no ANTHROPIC_API_KEY; the Claude login cannot list models) and the model catalog does not list it.",
-    });
-    expect(requests).toEqual([]);
-  });
-
-  it("C, Claude keyless behind ANTHROPIC_BASE_URL: still not asked, no request", async () => {
-    process.env.HW_INTERNAL_CLAUDE_LEGACY_AUTH = "1";
-    process.env.ANTHROPIC_BASE_URL = "http://gateway.invalid";
-
-    const result = failedCheck(
-      await new ClaudeModelCheck().check(
-        "anthropic",
-        "claude-sonnet-99",
-        { PATH: process.env.PATH, ANTHROPIC_BASE_URL: "http://gateway.invalid" },
-        checkOptions({ network: true }),
-      ),
-    );
-
-    expect(result.kind).toBe("unknown-model");
-    expect(result.message).toStartWith(
-      "Could not ask Anthropic about 'anthropic/claude-sonnet-99' (no ANTHROPIC_API_KEY",
-    );
-    expect(requests).toEqual([]);
-  });
-
-  it("C, Claude on Bedrock: a catalog miss names the 'models' block", async () => {
-    process.env.AWS_BEARER_TOKEN_BEDROCK = "test-bearer-token";
-
-    const result = failedCheck(
-      await new ClaudeModelCheck().check(
-        "amazon-bedrock",
-        "us.anthropic.claude-haiku-9-9-20990101-v1:0",
-        { PATH: process.env.PATH },
-        checkOptions({ network: true }),
-      ),
-    );
-
-    expect(result).toMatchObject({
-      kind: "unknown-model",
-      message:
-        "The model catalog does not list 'amazon-bedrock/us.anthropic.claude-haiku-9-9-20990101-v1:0', and Bedrock's model list cannot be asked " +
-        "(hankweave does not sign AWS requests). Use a listed Bedrock id, or declare it in a 'models' block.",
-    });
-  });
-
   it("E, Pi: names the provider's key variable and Pi's auth store", async () => {
     const result = failedCheck(
       await checkPiModel("deepseek", "deepseek-v4-pro", {}, { network: false }),
@@ -743,81 +682,6 @@ describe("message texts", () => {
       message:
         "No credentials for provider 'deepseek' (checked the environment, this codon's env block and Pi's auth store). Set DEEPSEEK_API_KEY, or add the key in Pi's auth store.",
     });
-  });
-
-  it("E, Claude: no key and no legacy login", async () => {
-    const result = failedCheck(
-      await new ClaudeModelCheck().check(
-        "anthropic",
-        "claude-haiku-4-5",
-        { PATH: process.env.PATH },
-        checkOptions({ knownToCatalog: () => true }),
-      ),
-    );
-
-    expect(result).toMatchObject({
-      kind: "no-credentials",
-      message: "No authentication found (set ANTHROPIC_API_KEY)",
-    });
-  });
-
-  it("G, Claude: a CLI path that does not exist is harness-unavailable, not a key problem", async () => {
-    const cliPath = path.join(tmp, "no-such-claude");
-
-    const result = failedCheck(
-      await new ClaudeModelCheck().check(
-        "anthropic",
-        "claude-haiku-4-5",
-        { ANTHROPIC_API_KEY: "sk-ant-test-never-valid", CLAUDE_PATH_TO_CLAUDE_EXECUTABLE: cliPath },
-        checkOptions({ knownToCatalog: () => true }),
-      ),
-    );
-
-    expect(result).toMatchObject({
-      kind: "harness-unavailable",
-      message: `The Claude Agent SDK's CLI could not be found or started: Claude CLI not found at specified path: ${cliPath}`,
-    });
-  });
-});
-
-describe("a Bedrock id on the Claude route", () => {
-  it("never asks Anthropic's API, even with ANTHROPIC_API_KEY set and online checks on", async () => {
-    process.env.AWS_BEARER_TOKEN_BEDROCK = "test-bearer-token";
-    process.env.ANTHROPIC_API_KEY = "sk-ant-test-never-valid";
-    process.env.HANKWEAVE_RUNTIME_NO_ONLINE_MODEL_CHECKS = "0";
-    const hit = "us.anthropic.claude-haiku-4-5-20251001-v1:0";
-    const miss = "us.anthropic.claude-haiku-9-9-20990101-v1:0";
-    const env = { PATH: process.env.PATH, ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY };
-
-    const check = new ClaudeModelCheck();
-    expect(check.runs("amazon-bedrock", hit)).toBe(true);
-    const direct = await Promise.all(
-      [hit, miss].map((id) =>
-        check.check(
-          "amazon-bedrock",
-          id,
-          env,
-          checkOptions({ network: true, knownToCatalog: (_p, m) => m === hit }),
-        ),
-      ),
-    );
-    expect(direct.map((r) => r.ok)).toEqual([true, false]);
-
-    const models = await load(
-      { hank: hankOf([`amazon-bedrock/${hit}`, `amazon-bedrock/${miss}`]) },
-      {
-        harnesses: { codon: [new ClaudeModelCheck(), new PiModelCheck()], sentinel: [] },
-        env,
-        network: true,
-      },
-    );
-    expect(confirmed(models.check(`amazon-bedrock/${hit}`)).provenance?.evidence).toBe("catalog");
-    expect(failed(models.check(`amazon-bedrock/${miss}`)).message).toStartWith(
-      `The model catalog does not list 'amazon-bedrock/${miss}'`,
-    );
-
-    // The miss refreshes the missing models.dev cache once; nothing else is asked.
-    expect(requests.map((r) => r.url)).toEqual(["https://models.dev/api.json"]);
   });
 });
 
@@ -839,7 +703,7 @@ describe("Pi credentials from its own auth store", () => {
     // The same through Models, with the real Pi check and an empty env.
     const models = await load(
       { hank: hankOf(["deepseek/deepseek-v4-pro"]) },
-      { harnesses: { codon: [new ClaudeModelCheck(), new PiModelCheck()], sentinel: [] } },
+      { harnesses: { codon: [new PiModelCheck()], sentinel: [] } },
     );
     expect(confirmed(models.check("deepseek/deepseek-v4-pro")).provenance?.evidence).toBe(
       "pi catalog",

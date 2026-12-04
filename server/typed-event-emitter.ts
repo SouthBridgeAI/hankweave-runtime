@@ -88,19 +88,7 @@ export class TypedEventEmitter<T extends Record<string, unknown[]>> {
 // Define server event map
 export interface ServerInternalEvents {
   event: [ServerEvent];
-  exit: [code: number];
   error: [error: Error];
-  stdout: [data: string];
-  stderr: [data: string];
-  [key: string]: unknown[]; // Index signature to satisfy constraint
-}
-
-// Define process manager event map
-export interface ProcessEvents {
-  exit: [code: number, isContextExceeded: boolean];
-  error: [error: Error];
-  stdout: [data: string];
-  stderr: [data: string];
   [key: string]: unknown[]; // Index signature to satisfy constraint
 }
 

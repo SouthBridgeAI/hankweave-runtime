@@ -11,7 +11,6 @@ import {
   validateHank,
 } from "../../server/config";
 import { HankConfigFile } from "../../server/hank-dir.js";
-import { Models } from "../../server/llm/index.js";
 import { CodonId } from "../../server/types/branded-types";
 import type { ModelName } from "../../server/types/types";
 import { Logger } from "../../server/utils";
@@ -1989,38 +1988,6 @@ describe("validateHank", () => {
     expect(result.codonCount).toBe(2);
   });
 
-  test("reports the installed Models instance's harness checks, not per-model self-tests", async () => {
-    createTestFile(path.join(tempDir, "prompt.md"), "Test prompt");
-
-    const config = [
-      {
-        id: "anthropic-codon",
-        name: "Anthropic Codon",
-        model: "anthropic/claude-opus-4-6",
-        continuationMode: "fresh",
-        promptFile: "./prompt.md",
-      },
-      {
-        id: "gemini-codon",
-        name: "Gemini Codon",
-        model: "google/gemini-2.5-flash",
-        continuationMode: "fresh",
-        promptFile: "./prompt.md",
-      },
-    ];
-
-    writeHankConfig(configPath, config);
-    const result = await validateHank({
-      configPath,
-      executionPath: projectPath,
-      logger: testLogger,
-    });
-
-    // Models.load checked every model before parsing; validateHank only
-    // surfaces those reports. The parse-mode preload ran no harness checks.
-    expect(result.shimSelfTests).toEqual(Models.current().harnessReports());
-  });
-
   test("rejects a sentinel model written without a provider", async () => {
     createTestFile(path.join(tempDir, "prompt.md"), "Test prompt");
 
@@ -2317,12 +2284,9 @@ describe("loadRuntimeConfig", () => {
     const runtimeContent = {
       port: 8080,
       autostart: true,
-      withoutProxy: false,
       model: "anthropic/claude-opus-4-6",
-      anthropicBaseUrl: "https://api.example.com",
       outputDirectory: "/tmp/output",
       executionBaseDir: "/tmp/executions",
-      logParsingInterval: 2000,
       dataHashTimeLimit: 10000,
       sentinel: {
         enablePersistence: true,
@@ -2337,18 +2301,20 @@ describe("loadRuntimeConfig", () => {
 
     expect(result.port).toBe(8080);
     expect(result.autostart).toBe(true);
-    expect(result.withoutProxy).toBe(false);
     expect(result.model).toBe("anthropic/claude-opus-4-6");
-    expect(result.anthropicBaseUrl).toBe("https://api.example.com");
     expect(result.outputDirectory).toBe("/tmp/output");
     expect(result.executionBaseDir).toBe("/tmp/executions");
-    expect(result.logParsingInterval).toBe(2000);
     expect(result.dataHashTimeLimit).toBe(10000);
     expect(result.sentinel).toEqual({
       enablePersistence: true,
       healthCheckGracePeriodMs: 5000,
       waitForAllHealthChecks: false,
     });
+  });
+
+  test("rejects the removed logParsingInterval runtime option", () => {
+    createTestFile(runtimeConfigPath, JSON.stringify({ logParsingInterval: 1000 }));
+    expect(() => loadRuntimeConfig(runtimeConfigPath)).toThrow("logParsingInterval");
   });
 
   test("loads minimal runtime config with only one field", () => {
@@ -2414,6 +2380,22 @@ describe("loadRuntimeConfig", () => {
 
     createTestFile(runtimeConfigPath, JSON.stringify(runtimeContent, null, 2));
     expect(() => loadRuntimeConfig(runtimeConfigPath)).toThrow("Invalid runtime config file");
+  });
+
+  test("accepts a leftover telemetry block with a deprecation warning and drops it", () => {
+    createTestFile(
+      runtimeConfigPath,
+      JSON.stringify({ port: 8080, telemetry: { enabled: false, endpoint: "not-a-url" } }),
+    );
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const result = loadRuntimeConfig(runtimeConfigPath);
+      expect(result).toEqual({ port: 8080 });
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]?.[0])).toContain('"telemetry" is deprecated and ignored');
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   test("validates sentinel nested object", () => {
@@ -2558,30 +2540,23 @@ describe("loadHankweaveRuntimeEnvVars", () => {
   });
 
   test("parses boolean using numeric 0", () => {
-    process.env.HANKWEAVE_RUNTIME_WITHOUT_PROXY = "0";
+    process.env.HANKWEAVE_RUNTIME_SHOW_COSTS = "0";
 
     const result = loadHankweaveRuntimeEnvVars();
-    expect(result.withoutProxy).toBe(false);
+    expect(result.showCosts).toBe(false);
   });
 
   test("parses multiple top-level env vars", () => {
     process.env.HANKWEAVE_RUNTIME_PORT = "9000";
     process.env.HANKWEAVE_RUNTIME_MODEL = "anthropic/claude-sonnet-4-6";
     process.env.HANKWEAVE_RUNTIME_AUTOSTART = "true";
-    process.env.HANKWEAVE_RUNTIME_WITHOUT_PROXY = "false";
+    process.env.HANKWEAVE_RUNTIME_SHOW_COSTS = "false";
 
     const result = loadHankweaveRuntimeEnvVars();
     expect(result.port).toBe(9000);
     expect(result.model).toBe("anthropic/claude-sonnet-4-6");
     expect(result.autostart).toBe(true);
-    expect(result.withoutProxy).toBe(false);
-  });
-
-  test("parses URL env var", () => {
-    process.env.HANKWEAVE_RUNTIME_ANTHROPIC_BASE_URL = "https://api.example.com";
-
-    const result = loadHankweaveRuntimeEnvVars();
-    expect(result.anthropicBaseUrl).toBe("https://api.example.com");
+    expect(result.showCosts).toBe(false);
   });
 
   test("parses string paths", () => {
@@ -2622,12 +2597,15 @@ describe("loadHankweaveRuntimeEnvVars", () => {
   });
 
   test("converts snake_case to camelCase", () => {
-    process.env.HANKWEAVE_RUNTIME_LOG_PARSING_INTERVAL = "2000";
     process.env.HANKWEAVE_RUNTIME_DATA_HASH_TIME_LIMIT = "10000";
 
     const result = loadHankweaveRuntimeEnvVars();
-    expect(result.logParsingInterval).toBe(2000);
     expect(result.dataHashTimeLimit).toBe(10000);
+  });
+
+  test("rejects the removed log parsing interval environment override", () => {
+    process.env.HANKWEAVE_RUNTIME_LOG_PARSING_INTERVAL = "1000";
+    expect(() => loadHankweaveRuntimeEnvVars()).toThrow("logParsingInterval");
   });
 
   test("ignores non-HANKWEAVE_RUNTIME_ prefixed env vars", () => {
@@ -2657,14 +2635,6 @@ describe("loadHankweaveRuntimeEnvVars", () => {
 
   test("throws error for invalid model enum", () => {
     process.env.HANKWEAVE_RUNTIME_MODEL = "invalid-model-xyz";
-
-    expect(() => loadHankweaveRuntimeEnvVars()).toThrow(
-      "Invalid environment variable configuration",
-    );
-  });
-
-  test("throws error for invalid URL format", () => {
-    process.env.HANKWEAVE_RUNTIME_ANTHROPIC_BASE_URL = "not-a-url";
 
     expect(() => loadHankweaveRuntimeEnvVars()).toThrow(
       "Invalid environment variable configuration",
@@ -2704,12 +2674,9 @@ describe("loadHankweaveRuntimeEnvVars", () => {
   test("handles all supported fields", () => {
     process.env.HANKWEAVE_RUNTIME_PORT = "8080";
     process.env.HANKWEAVE_RUNTIME_AUTOSTART = "true";
-    process.env.HANKWEAVE_RUNTIME_WITHOUT_PROXY = "false";
     process.env.HANKWEAVE_RUNTIME_MODEL = "anthropic/claude-opus-4-6";
-    process.env.HANKWEAVE_RUNTIME_ANTHROPIC_BASE_URL = "https://api.example.com";
     process.env.HANKWEAVE_RUNTIME_OUTPUT_DIRECTORY = "/tmp/output";
     process.env.HANKWEAVE_RUNTIME_EXECUTION_BASE_DIR = "/tmp/executions";
-    process.env.HANKWEAVE_RUNTIME_LOG_PARSING_INTERVAL = "2000";
     process.env.HANKWEAVE_RUNTIME_DATA_HASH_TIME_LIMIT = "10000";
     process.env.HANKWEAVE_RUNTIME_SENTINEL_ENABLE_PERSISTENCE = "true";
     process.env.HANKWEAVE_RUNTIME_SENTINEL_HEALTH_CHECK_GRACE_PERIOD_MS = "5000";
@@ -2719,12 +2686,9 @@ describe("loadHankweaveRuntimeEnvVars", () => {
 
     expect(result.port).toBe(8080);
     expect(result.autostart).toBe(true);
-    expect(result.withoutProxy).toBe(false);
     expect(result.model).toBe("anthropic/claude-opus-4-6");
-    expect(result.anthropicBaseUrl).toBe("https://api.example.com");
     expect(result.outputDirectory).toBe("/tmp/output");
     expect(result.executionBaseDir).toBe("/tmp/executions");
-    expect(result.logParsingInterval).toBe(2000);
     expect(result.dataHashTimeLimit).toBe(10000);
     expect(result.sentinel).toEqual({
       enablePersistence: true,

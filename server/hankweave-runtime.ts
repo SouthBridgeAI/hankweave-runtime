@@ -14,11 +14,15 @@ import { synthesizeMissingFailureReason } from "./error-classification.js";
 import { EventJournal } from "./event-journal.js";
 import { ExecutionLayout } from "./execution-layout.js";
 import { updateExecutionRuntimeMetadata } from "./execution-setup.js";
-import { analyzeExecutionThread, findContinuationSessionId } from "./execution-thread.js";
+import {
+  analyzeExecutionThread,
+  type ExecutionThread,
+  findContinuationSessionId,
+} from "./execution-thread.js";
 import { assertGitAvailable } from "./git-support.js";
 import { describeIgnoredEntries, HankDir } from "./hank-dir.js";
+import { assertNoLegacySdkContinuations } from "./legacy-sdk-continuation.js";
 import { Models } from "./llm/index.js";
-import { ProxyRunner } from "./llm-proxy.js";
 import { Replay } from "./replay.js";
 import { RetryCoordinator } from "./retry-coordinator.js";
 import {
@@ -87,8 +91,8 @@ import type {
   ToolResultContent,
   ToolUseContent,
   UserMessage,
-} from "./types/claude-session-schema.js";
-import { APITimeoutError, ErrorSeverity } from "./types/error-types.js";
+} from "./types/codon-log-schema.js";
+import { ErrorSeverity } from "./types/error-types.js";
 import {
   type CodonExecution,
   type CodonStatus,
@@ -146,9 +150,6 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
   private clients: Map<string, HankweaveWebSocket<ClientData>> = new Map();
   public readonly config: HankweaveConfig;
   private logger: Logger;
-
-  // Proxy server
-  private proxyRunner: ProxyRunner | null = null;
 
   // Replay mode (replays existing JSONL logs instead of making real LLM calls)
   private replay: Replay | undefined;
@@ -223,10 +224,6 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
 
   // Failure tracking
   private codonFailureReason?: FailureReason;
-  /** The original Error object that caused a codon failure (when available).
-   *  Stored separately from codonFailureReason because Error objects aren't
-   *  JSON-serializable. Used by error tracking to send real stack traces. */
-  private codonFailureError?: Error;
   private isForceStopping = false;
 
   // Failure-policy decisions and retry bookkeeping (see RetryCoordinator for
@@ -255,11 +252,6 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
   private sentinelManager: SentinelManager;
   private sentinelConfigLoader: SentinelConfigLoader;
   private currentCodonSentinels = new Set<string>();
-
-  // Telemetry collector (optional - may be disabled)
-  private telemetryCollector:
-    | import("./telemetry/telemetry-collector.js").TelemetryCollector
-    | null = null;
 
   constructor(
     config: Omit<HankweaveConfig, keyof typeof DEFAULT_CONFIG> &
@@ -313,28 +305,12 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
       waitForHealthChecks: this.config.sentinel.waitForAllHealthChecks,
       rootDirectory: this.config.executionPath, // Ensure sentinel files are in execution directory
       skipProviderHealthChecks: Boolean(this.config.replayDir),
+      sentinelModels: this.config.replayDir ? undefined : this.sentinelModels(),
       resolveFileBody: (data) => this.bodyResolver.resolve(data),
     });
 
     // Set up state manager listeners
     this.setupStateManagerListeners();
-  }
-
-  /**
-   * Set the telemetry collector for this runtime.
-   * Called from index.ts after config resolution.
-   */
-  setTelemetryCollector(
-    collector: import("./telemetry/telemetry-collector.js").TelemetryCollector,
-  ): void {
-    this.telemetryCollector = collector;
-
-    // Subscribe to events for telemetry collection
-    if (collector.isEnabled()) {
-      this.on("event", (event) => {
-        collector.handleEvent(event);
-      });
-    }
   }
 
   private setupStateManagerListeners(): void {
@@ -517,7 +493,6 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
       // expose a directory that could still be receiving writes.
       try {
         this.server?.stop();
-        this.proxyRunner?.stop();
         // Recovery with autostart may already have started a codon before the
         // server bound. Stop the agent before the journal closes and the lease
         // is released; no exit checkpoint, the tree is not trustworthy mid-startup.
@@ -589,18 +564,13 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
 
     this.startWebSocketServer();
 
-    const actualProxyPort = this.startProxyServer();
-
-    // Publish the actual ports for --attach
-    this.publishRuntimePorts(this.config.port, actualProxyPort);
+    // Publish the actual port for --attach
+    this.publishRuntimePorts(this.config.port);
 
     // Prominent port display
     console.log(`\n${"═".repeat(50)}`);
     console.log(`  Hankweave Server Started`);
     console.log(`  WebSocket: ws://localhost:${this.config.port}`);
-    if (actualProxyPort !== undefined) {
-      console.log(`  Proxy:     http://localhost:${actualProxyPort}`);
-    }
     console.log(`${"═".repeat(50)}\n`);
 
     this.registerTerminationHandlers();
@@ -639,6 +609,7 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
     // storage was proven readable by stateManager.initialize(), so this
     // strict build cannot mistake "unreadable" for "no checkpoints".
     const thread = await this.stateManager.getExecutionThreadForRecovery();
+    this.refuseLegacySdkContinuations(thread);
 
     if (this.replay) {
       // In replay mode, always start a fresh run — we replay all codons from scratch
@@ -676,8 +647,19 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
     }
   }
 
+  /**
+   * Upgrade policy (intermediates/71): a 0.12 execution whose next
+   * continuation would resume a session written by the removed Claude Agent
+   * SDK cannot be continued here — refuse now, before any run is
+   * established, instead of failing that codon mid-run.
+   */
+  private refuseLegacySdkContinuations(thread: ExecutionThread | null): void {
+    if (this.replay || !this.config.isResuming) return;
+    assertNoLegacySdkContinuations(thread, this.stateManager.getState(), this.config.executionPath);
+  }
+
   private startWebSocketServer(): void {
-    // Start WebSocket server FIRST (to get dynamic port before proxy starts)
+    // Start the WebSocket server
     this.logger.log(`[DEBUG] About to start WebSocket server on port ${this.config.port}...`);
     try {
       this.server = serve<ClientData>({
@@ -739,59 +721,6 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
     }
   }
 
-  private startProxyServer(): number | undefined {
-    // NOW start proxy server AFTER we know the actual WebSocket port
-    let actualProxyPort: number | undefined;
-    if (!this.config.withoutProxy) {
-      const preferredProxyPort = this.config.port + 1;
-      this.logger.log(`Attempting to start proxy on port ${preferredProxyPort}`);
-
-      try {
-        this.proxyRunner = new ProxyRunner(
-          "passthrough",
-          preferredProxyPort,
-          this.config.anthropicBaseUrl || "https://api.anthropic.com",
-          this.logger,
-        );
-        this.proxyRunner.start();
-        actualProxyPort = this.proxyRunner.getActualPort() ?? preferredProxyPort;
-        this.logger.log(`Proxy server started on port ${actualProxyPort}`);
-      } catch (error) {
-        // If preferred port fails, try dynamic allocation
-        // Check for EADDRINUSE via code property or error message.
-        if (this.isProxyPortError(error)) {
-          this.logger.log(`Port ${preferredProxyPort} unavailable, using dynamic port for proxy`);
-          this.proxyRunner = new ProxyRunner(
-            "passthrough",
-            0, // Let OS assign
-            this.config.anthropicBaseUrl || "https://api.anthropic.com",
-            this.logger,
-          );
-          this.proxyRunner.start();
-          actualProxyPort = this.proxyRunner.getActualPort() ?? 0;
-          this.logger.log(`Proxy server started on dynamic port ${actualProxyPort}`);
-        } else {
-          // Log unexpected error for debugging, then re-throw
-          this.logger.log(`Unexpected proxy startup error: ${error}`, "error");
-          throw error;
-        }
-      }
-    } else {
-      this.logger.log("Proxy server disabled");
-    }
-    return actualProxyPort;
-  }
-
-  private isProxyPortError(error: unknown): boolean {
-    return (
-      error instanceof Error &&
-      (("code" in error && (error as NodeJS.ErrnoException).code === "EADDRINUSE") ||
-        error.message.toLowerCase().includes("address") ||
-        error.message.toLowerCase().includes("port") ||
-        error.message.toLowerCase().includes("eaddrinuse"))
-    );
-  }
-
   private registerTerminationHandlers(): void {
     // Handle process termination — second signal escalates to force shutdown
     process.on("SIGINT", () => {
@@ -837,15 +766,13 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
   }
 
   /**
-   * Record the actual server ports in execution metadata.
+   * Record the actual server port in execution metadata.
    * Called after WebSocket server binds when using dynamic ports.
    */
-  private publishRuntimePorts(actualPort: number, proxyPort?: number): void {
-    updateExecutionRuntimeMetadata(this.config.executionPath, { port: actualPort, proxyPort });
+  private publishRuntimePorts(actualPort: number): void {
+    updateExecutionRuntimeMetadata(this.config.executionPath, { port: actualPort });
     this.runtimePortsPublished = true;
-    this.logger.log(
-      `Runtime discovery updated with port ${actualPort}${proxyPort !== undefined ? `, proxy ${proxyPort}` : ""}`,
-    );
+    this.logger.log(`Runtime discovery updated with port ${actualPort}`);
   }
 
   // -------------
@@ -931,7 +858,6 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
         agentRootPath: this.config.agentRootPath,
         dataPath: this.config.dataPathInExecutionDir,
         port: this.config.port,
-        proxyPort: this.proxyRunner?.getActualPort() ?? undefined,
         outputDirectory: this.config.outputDirectory,
       },
     };
@@ -1526,16 +1452,10 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
       },
       executionPlan: state.executionPlan,
       logger: this.logger,
-      telemetry: this.telemetryCollector ?? undefined,
       ...(startingConditions?.type === "continuation" && {
         priorRuns: { runs: state.runs, currentRunId: runId },
       }),
     });
-
-    // Set run ID on telemetry collector for LLM analytics trace correlation
-    if (this.telemetryCollector) {
-      this.telemetryCollector.setRunId(runId);
-    }
 
     this.logger.log(`Started new run: ${runId}`);
   }
@@ -1677,7 +1597,6 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
         this.logger.log(errorMessage, "error");
 
         // Set failure reason
-        this.codonFailureError = new Error(errorMessage);
         this.codonFailureReason = {
           type: "unknown",
           retriable: false,
@@ -1786,7 +1705,7 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
       // Calculate log path to use run folder
       // Use codonId (runtime ID with iteration suffix) instead of codon.id (base config ID)
       // Replace # with - for safer file names
-      const logFileName = `${codonId.replace(/#/g, "-")}-claude.log`;
+      const logFileName = `${codonId.replace(/#/g, "-")}-codon.log`;
       const logPath = path.join(runFolder, logFileName);
 
       // Create runner for this codon and store in map (single source of truth)
@@ -1807,11 +1726,9 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
         agentRootPath: this.config.agentRootPath,
         logger: this.logger,
         models: Models.current(),
-        logParsingInterval: this.config.logParsingInterval,
-        anthropicBaseUrl: this.proxyRunner?.proxyUrl,
         logPath,
         globalSystemPrompt: this.config.globalSystemPrompt,
-        // Wiring: CLI --shim-idle-timeout → resolveSettings → serverConfig → here → CodonRunner → ClaudeAgentSDKManager / PiSdkManager
+        // Wiring: CLI --shim-idle-timeout → resolveSettings → serverConfig → here → CodonRunner → PiSdkManager
         shimIdleTimeout: this.config.shimIdleTimeout,
         files: this.workspace.files,
         // Budget is always initialized in startNewRun() before any codon execution
@@ -1862,23 +1779,14 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
       await runner.run(previousSessionId ? SessionId(previousSessionId) : undefined);
       this.logger.log(`[runCodon] Runner.run() completed for codon ${codonId}`, "debug");
 
-      // Validate process started
-      this.logger.log(`[runCodon] Validating process started for codon ${codonId}`, "debug");
       if (!this.currentRunId) {
-        throw new Error("No active run while starting Claude process");
+        throw new Error("No active run while starting the codon session");
       }
 
-      const pid = runner.getPid();
-      this.logger.log(`[runCodon] Got PID ${pid} for codon ${codonId}`, "debug");
-      if (!pid) {
-        throw new Error("Failed to get process PID");
-      }
-
-      // Transition to initializing (fire-and-forget)
-      this.logger.log(
-        `[runCodon] Transitioning codon ${codonId} to initializing (PID: ${pid})`,
-        "debug",
-      );
+      // The session runs embedded in this server process, so the persisted
+      // `claudePid` is the server's own pid; the harness has no child process
+      // to report. Transition to initializing (fire-and-forget).
+      this.logger.log(`[runCodon] Transitioning codon ${codonId} to initializing`, "debug");
       this.stateManager.transition({
         type: "CodonTransitioned",
         data: {
@@ -1887,7 +1795,7 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
           from: "starting",
           to: "initializing",
           metadata: {
-            claudePid: pid,
+            claudePid: process.pid,
             claudeLogPath: path.relative(this.config.executionPath, logPath),
             ...(previousSessionId && {
               previousSessionId: SessionId(previousSessionId),
@@ -1984,24 +1892,20 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
       this.handleError(error, `Process for codon ${codonId}`, ErrorSeverity.FATAL);
     });
 
-    // Live display of failures the runner classifies (error results, timeouts).
+    // Live display of the harness's failure verdict on an attempt's exit.
     // Forward as a non-fatal error event; nothing is stored — the authoritative
     // outcome is read via runner.getOutcome() in handleCodonComplete.
-    runner.on("codonFailure", ({ reason, error }) => {
+    runner.on("codonFailure", ({ reason }) => {
       this.logger.log(`Codon ${codonId} failure classified: ${reason.message}`, "error");
       this.emit("event", {
         id: EventId(generateId()),
         timestamp: new Date().toISOString(),
         type: "error",
         data: {
-          // APITimeoutError carries the legacy display message + timing context
-          message: error instanceof APITimeoutError ? error.message : reason.message,
+          message: reason.message,
           codon: codonId,
           fatal: false,
-          severity: error instanceof APITimeoutError ? error.severity : ErrorSeverity.CODON,
-          ...(error instanceof APITimeoutError && {
-            context: JSON.stringify(error.context),
-          }),
+          severity: ErrorSeverity.CODON,
         },
       } as ErrorEvent);
     });
@@ -2181,8 +2085,8 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
       });
     }
 
-    // Presentation-only: timeout detection lives in
-    // CodonRunner.detectAssistantTimeout, and cost tracking in CostTracker.
+    // Presentation-only: failure classification lives in the harness, and
+    // cost tracking in CostTracker.
 
     const content = msg.message.content;
     const contentArray = Array.isArray(content)
@@ -2443,36 +2347,9 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
     // Get current status before any transitions
     const currentStatus = currentCodon.status;
 
-    // Drain the log parser instead of sleeping for it.
-    //
-    // This used to be `await sleep(logParsingInterval * 2)` — a 2-second flat
-    // tax on every codon completion at the production default, and ~35% of the
-    // offline test tier's wall time. The sleep was a guess with both failure
-    // modes: usually the parser is ALREADY caught up (every exit path runs
-    // `emitExit` → `parseNow()` synchronously before the exit event fires), so
-    // the wait bought nothing; and when the final result line was still
-    // buffered in the manager's write stream, a fixed wait could still be too
-    // short on a loaded machine — the "Timeout waiting for state.transition"
-    // flake was exactly that.
-    //
-    // Now: re-parse on demand and stop the moment the result message is in.
-    // The old sleep duration survives only as the ceiling, for exits that
-    // legitimately have no result message (crashes, kills).
-    {
-      const drainDeadline = Date.now() + this.config.logParsingInterval * 2;
-      runner?.parseLog();
-      while (runner && !runner.hasResultMessage() && Date.now() < drainDeadline) {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-        runner.parseLog();
-      }
-    }
-
-    // The parse above only QUEUES state transitions (running → completing and
-    // the cost updates). The old sleep incidentally gave the queue time to
-    // apply; without this the final transition below can read a stale
-    // `running` and be rejected as `running → completed`. Wait for the queue
-    // explicitly — that, plus the drained parser, is the entire condition the
-    // old sleep was approximating.
+    // Manager exit guarantees recording and message delivery have finished.
+    // Message listeners enqueue state transitions; wait for those to apply
+    // before reading the codon's status and completing it.
     await this.stateManager.waitForPendingTransitions();
 
     // Re-fetch the specific codon after potential transition to completing
@@ -2609,14 +2486,14 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
     } else if (isContextExceeded && this.stateManager.isContextExceededAcceptable(codonId)) {
       // Context exceeded in a loop that terminates on context exceeded = completed.
       //
-      // Checked BEFORE the exit-0-error-result branch below: input-overflow
-      // signals arrive as ERROR results ("Prompt is too long" from the Claude
-      // SDK, context_length_exceeded through pi — see isContextExceeded), and
-      // in replay the process exits 0 after writing them. With the old order
-      // those completions were shadowed into failures on the exit-0 path while
-      // the live path (SDK throws → exit 1) completed — a live/replay
-      // divergence. Non-context error results (billing, auth, …) don't match
-      // isContextExceeded and still fail below.
+      // Checked BEFORE the exit-0-error-result branch below: a provider's
+      // overflow rejection arrives as an ERROR result (stamped
+      // context_overflow by the harness — see isContextExceeded), and in
+      // replay the process exits 0 after writing it. With the old order those
+      // completions were shadowed into failures on the exit-0 path while the
+      // live path exited 1 and completed — a live/replay divergence.
+      // Non-overflow error results (billing, auth, …) carry no stamp and
+      // still fail below.
       finalStatus = "completed";
 
       // Emit info event for clarity
@@ -2663,8 +2540,6 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
           // preserve the bounded-retriable backstop.
           sessionEstablished: outcome?.sessionEstablished ?? true,
         });
-      // Keep the runner's Error for telemetry stacks (e.g. APITimeoutError).
-      this.codonFailureError = outcome?.failureError ?? this.codonFailureError;
     }
 
     // Create checkpoint BEFORE state transition. Left unset only when the
@@ -2687,7 +2562,6 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
       if (finalStatus === "completed") {
         // For completed codons, checkpoint failure is critical
         finalStatus = "failed";
-        this.codonFailureError = toError(error);
         this.codonFailureReason = {
           type: "unknown",
           retriable: false,
@@ -2941,15 +2815,14 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
       shouldAbort: () => this.isShuttingDown,
     });
 
-    // Capture the classified failure context BEFORE cleanup. cleanupCurrentCodon()
-    // (below) nulls this.codonFailureReason/Error, but the failure-policy
-    // resolution and telemetry below still need them — otherwise resolveFailurePolicy
-    // sees "no failure reason", treats every retriable failure as non-retriable, and
+    // Capture the classified failure reason BEFORE cleanup. cleanupCurrentCodon()
+    // (below) nulls this.codonFailureReason, but the failure-policy resolution
+    // below still needs it — otherwise resolveFailurePolicy sees "no failure
+    // reason", treats every retriable failure as non-retriable, and
     // `onFailure: "retry"` silently falls back to abort (and `onFailure: "abort"`
     // shuts down instead of staying active). Covered by
     // tests/e2e/error-classification-replay-e2e.test.ts.
     const capturedFailureReason = this.codonFailureReason;
-    const capturedFailureError = this.codonFailureError;
 
     // Clean up - now happens after state is persisted
     // RACE CONDITION FIX: Look up the runner by codonId from the map
@@ -3011,44 +2884,6 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
         } as import("./types/types.js").ServerIdleEvent);
       }
     } else if (finalStatus === "failed" && !this.isShuttingDown) {
-      // Capture error for PostHog error tracking
-      try {
-        const { captureError } = await import("./telemetry/error-tracking.js");
-        const { sha256 } = await import("./telemetry/privacy-maps.js");
-        const { getMetadata } = await import("./utils.js");
-        const failureType = capturedFailureReason?.type || "unknown";
-        const failureMsg = capturedFailureReason?.message || `Codon ${codonId} failed`;
-
-        // Use the original error when available — its stack trace points to where
-        // the failure actually happened. Fall back to a synthetic error if we
-        // don't have the original (e.g., failures detected from log analysis).
-        const err = capturedFailureError || new Error(failureMsg);
-        err.name = `CodonFailure:${failureType}`;
-
-        // Look up codon position from execution plan for correlation
-        const executionPlan = this.stateManager.getState().executionPlan;
-        const codonPosition = executionPlan.findIndex((e) => e.codonId === codonId);
-
-        captureError(err, {
-          codonStatus: "failed",
-          runStatus: "failed",
-          failureType,
-          exitCode,
-          errorCode: failureType,
-          // Correlation context for cross-referencing with telemetry events
-          runIdHash: this.currentRunId ? sha256(this.currentRunId) : undefined,
-          codonIdHash: sha256(codonId),
-          codonPosition: codonPosition >= 0 ? codonPosition : undefined,
-          model:
-            typeof codonConfig.model === "string"
-              ? codonConfig.model
-              : codonConfig.model?.name || codonConfig.model?.modelId,
-          hankweaveVersion: getMetadata().version,
-        });
-      } catch {
-        // Silent fail - error tracking should never impact runtime
-      }
-
       const decision = this.retryCoordinator.decide(codonId, codonConfig, capturedFailureReason);
 
       switch (decision.action) {
@@ -3425,7 +3260,7 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
 
     const runner = this.codonRunners.get(this.currentCodon.codonId);
     if (runner) {
-      await runner.kill("SIGTERM");
+      await runner.kill();
     }
   }
 
@@ -3511,7 +3346,6 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
     this.isForceStopping = true;
 
     // Set failure reason
-    this.codonFailureError = new Error(`Force stopped: ${reason || "user request"}`);
     this.codonFailureReason = {
       type: "unknown",
       retriable: true,
@@ -3540,7 +3374,7 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
     if (this.currentCodon) {
       const runner = this.codonRunners.get(this.currentCodon.codonId);
       if (runner) {
-        await runner.kill("SIGTERM");
+        await runner.kill();
       }
     }
 
@@ -3820,6 +3654,41 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
   // -------------
 
   /**
+   * The folder relative sentinel config paths like "sentinels/check.json"
+   * resolve from: hank.json's, made absolute in case hank.json was given as a
+   * relative path (the loader, via HankDir, rejects relative base dirs), else
+   * the configured cwd.
+   */
+  private sentinelHankDirectory(): string {
+    return this.config.configPath
+      ? path.dirname(path.resolve(this.config.configPath))
+      : this.config.cwd;
+  }
+
+  /**
+   * Every model this hank's sentinels name, so provider health checks cover
+   * only those providers. A quiet read of the configs: one that fails to load
+   * is reported when its codon loads it. Undefined when the read itself fails,
+   * which leaves every configured provider checked, as before.
+   */
+  private sentinelModels(): string[] | undefined {
+    const loader = new SentinelConfigLoader();
+    try {
+      const hankDirectory = this.sentinelHankDirectory();
+      return this.config.codons
+        .flatMap((entry) => (entry.type === "loop" ? entry.codons : [entry]))
+        .flatMap((codon) =>
+          codon.sentinels?.length
+            ? loader.loadConfigsForCodon(codon.sentinels, codon.id, hankDirectory).configs
+            : [],
+        )
+        .flatMap((loaded) => loaded.config.model ?? []);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
    * Load sentinels for a codon.
    * Parses configs, passes to SentinelManager for instantiation.
    *
@@ -3841,14 +3710,7 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
       "info",
     );
 
-    // Relative sentinel config paths like "sentinels/check.json" are resolved
-    // from the folder hank.json lives in. path.resolve makes that folder
-    // absolute in case hank.json itself was given as a relative path — the
-    // loader (via HankDir) rejects relative base dirs. If there is no
-    // configPath, the configured cwd is used instead.
-    const hankDirectory = this.config.configPath
-      ? path.dirname(path.resolve(this.config.configPath))
-      : this.config.cwd;
+    const hankDirectory = this.sentinelHankDirectory();
     const loadResult = this.sentinelConfigLoader.loadConfigsForCodon(
       codon.sentinels,
       codon.id,
@@ -4025,7 +3887,6 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
 
     this.currentCodon = undefined;
     this.codonFailureReason = undefined;
-    this.codonFailureError = undefined;
     this.isForceStopping = false;
     this.isSkippingCodon = false; // Reset skip flag after codon completion
 
@@ -4306,13 +4167,11 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
     failure: PreparationFailure,
   ): Promise<void> {
     this.codonFailureReason = failure.failureReason;
-    this.codonFailureError = failure.error;
     if (failure.phase === "checkpoint") {
       await this.failCodonAtStart(
         codonId,
         codon,
         failure.failureReason.message ?? failure.error.message,
-        failure.error,
         true,
       );
       return;
@@ -4404,11 +4263,9 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
     codonId: CodonId,
     codon: Codon,
     message: string,
-    error: Error,
     alreadyFailed = false,
   ): Promise<void> {
     this.logger.log(message, "error");
-    this.codonFailureError = error;
     this.codonFailureReason = { type: "unknown", retriable: false, message };
 
     if (!alreadyFailed && this.currentRunId) {
@@ -4580,7 +4437,7 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
 
     await this.stopAgentsForShutdown(reason);
 
-    const runForTelemetry = this.finalizeRunForShutdown(reason);
+    const runAtShutdown = this.finalizeRunForShutdown(reason);
 
     // Wait for any pending state transitions
     await this.stateManager.waitForPendingTransitions();
@@ -4589,8 +4446,6 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
     // returns. Tests may replace or delete the execution directory immediately
     // after this method resolves.
     await this.eventJournalAppendQueue;
-
-    await this.flushShutdownTelemetry(runForTelemetry);
 
     // Keep lifetime exclusion and diagnostics through journal finalization.
 
@@ -4613,8 +4468,8 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
         } catch (error) {
           this.logger.log(`Trace snapshot failed: ${error}`, "error");
         }
-        await this.finalizeJournalForShutdown(runForTelemetry, reason, exitCode);
-        const finalExitCode = this.computeExitCode(reason, exitCode, runForTelemetry);
+        await this.finalizeJournalForShutdown(runAtShutdown, reason, exitCode);
+        const finalExitCode = this.computeExitCode(reason, exitCode, runAtShutdown);
         this.logger.log(`Shutdown: ${reason} (exit code: ${finalExitCode})`);
         this.clearRuntimeMetadata();
         return { exitCode: finalExitCode, trace };
@@ -4643,15 +4498,15 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
   }
 
   /**
-   * Kill the running agent and wait for it to die (up to PROCESS_KILL_GRACE_MS
-   * with SIGKILL escalation for shims). Shared by shutdown and startup failure.
+   * Stop the running agent within the harness's abort and recording grace
+   * periods. Shared by shutdown and startup failure.
    */
   private async stopCurrentCodon(): Promise<void> {
     if (!this.currentCodon) return;
     const runner = this.codonRunners.get(this.currentCodon.codonId);
     if (runner) {
       this.logger.log("Killing current codon runner for shutdown");
-      await runner.kill("SIGTERM");
+      await runner.kill();
     }
   }
 
@@ -4687,14 +4542,15 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
   private finalizeRunForShutdown(reason: string): Run | null {
     // Capture the current run BEFORE transitioning to completed/failed,
     // because RunCompleted/RunFailed clears currentRunId in state, which
-    // would make getCurrentRun() return null when telemetry needs it.
-    const runForTelemetry = this.stateManager.getCurrentRun();
+    // would make getCurrentRun() return null for the budget summary and
+    // shutdown finalization.
+    const runAtShutdown = this.stateManager.getCurrentRun();
 
     // Emit budget summary event BEFORE RunCompleted/RunFailed so that
     // clients watching for RunCompleted as the terminal event will have
     // already received the budget summary.
-    if (this.budget && runForTelemetry) {
-      const summary = this.budget.getBudgetSummary(runForTelemetry);
+    if (this.budget && runAtShutdown) {
+      const summary = this.budget.getBudgetSummary(runAtShutdown);
       if (summary) {
         this.emit("event", {
           id: EventId(generateId()),
@@ -4718,37 +4574,7 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
         data: { runId: this.currentRunId },
       });
     }
-    return runForTelemetry;
-  }
-
-  private async flushShutdownTelemetry(runForTelemetry: Run | null): Promise<void> {
-    // Send telemetry and flush Sentry before closing connections
-    if (this.telemetryCollector) {
-      try {
-        // Use the run snapshot captured before the RunCompleted/RunFailed transition.
-        // After those transitions, getCurrentRun() returns null (currentRunId is cleared).
-        // We need the run data to generate run_started, run_completed, and $ai_trace events.
-        //
-        // Re-fetch from state to get the final status (completed/failed) and endTime,
-        // falling back to the pre-transition snapshot if not found.
-        const finalRun = runForTelemetry
-          ? (this.stateManager.getState().runs.find((r) => r.runId === runForTelemetry.runId) ??
-            runForTelemetry)
-          : null;
-        await this.telemetryCollector.sendRunTelemetry(finalRun);
-        await this.telemetryCollector.shutdown();
-      } catch {
-        // Silent fail - telemetry should never block shutdown
-      }
-    }
-
-    // Flush PostHog error tracking
-    try {
-      const { flushErrorTracking } = await import("./telemetry/error-tracking.js");
-      await flushErrorTracking(2000);
-    } catch {
-      // Silent fail
-    }
+    return runAtShutdown;
   }
 
   private closeConnectionsForShutdown(): void {
@@ -4765,12 +4591,6 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
     if (this.server) {
       this.server.stop();
       this.server = null;
-    }
-
-    // Stop proxy server
-    if (this.proxyRunner) {
-      this.proxyRunner.stop();
-      this.proxyRunner = null;
     }
   }
 
@@ -4810,12 +4630,12 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
   }
 
   private async finalizeJournalForShutdown(
-    runForTelemetry: Run | null,
+    runAtShutdown: Run | null,
     reason: string,
     exitCode?: number,
   ): Promise<void> {
     if (!this.config.dietOnFinalize) return;
-    if (!this.hasTerminalRunForFinalization(runForTelemetry)) {
+    if (!this.hasTerminalRunForFinalization(runAtShutdown)) {
       this.logger.log("Journal diet skipped: run did not reach a terminal state");
       return;
     }
@@ -4926,7 +4746,7 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
       }
     }
 
-    // Minimal cleanup — skip checkpoints, telemetry, state transitions
+    // Minimal cleanup — skip checkpoints and state transitions
     this.cleanupCurrentCodon();
 
     this.closeConnectionsForShutdown();

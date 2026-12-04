@@ -1,7 +1,7 @@
 import path from "node:path";
 import type { FileNode, FileUpdatedSource } from "./schemas/event-schemas.js";
 import { TypedEventEmitter } from "./typed-event-emitter.js";
-import type { ToolInputMap, ToolName } from "./types/tool-types.js";
+import type { ToolName } from "./types/tool-types.js";
 import { type Logger, toError } from "./utils.js";
 import type { WorkspaceFiles, WorkspaceSelection } from "./workspace/files.js";
 
@@ -60,6 +60,8 @@ export class CodonFileTracker extends TypedEventEmitter<CodonFileTrackerEvents> 
   private readonly logger: Logger;
   private readonly pendingOperations = new Set<Promise<void>>();
   private recentFileAccess: RecentFileAccess | undefined;
+  /** Watched files this codon has seen: on disk at its start, or named by a tool call since. */
+  private readonly seen = new Set<string>();
   private initialized = false;
   private closed = false;
 
@@ -100,7 +102,9 @@ export class CodonFileTracker extends TypedEventEmitter<CodonFileTrackerEvents> 
     const files: Array<{ path: string; content: string; lastModified: Date }> = [];
     for (const filePath of await this.watched.files()) {
       const file = this.watched.read(filePath);
-      if (file !== null) files.push({ path: filePath, ...file });
+      if (file === null) continue;
+      files.push({ path: filePath, ...file });
+      this.seen.add(filePath);
     }
 
     if (files.length === 0) return;
@@ -174,61 +178,53 @@ export class CodonFileTracker extends TypedEventEmitter<CodonFileTrackerEvents> 
     this.removeAllListeners();
   }
 
-  private async handleFileToolCall<T extends ToolName>(
-    toolName: T,
+  private async handleFileToolCall(
+    toolName: ToolName,
     toolInput: Record<string, unknown> | undefined,
     toolUseId: string,
   ): Promise<void> {
-    let rawPath: string | null = null;
-    // null = the tool input does not carry the body (Edit/MultiEdit diffs, or
-    // a malformed Write) — only then do we fall back to reading the disk.
-    // Presence-based, not truthiness-based: a Write of "" is a real body and
-    // must fingerprint as the empty string, never as the file's old contents.
-    let content: string | null = null;
-
     // These are intentionally the existing tool-use-time semantics: events
     // still describe attempted tool calls, not confirmed results (the
     // attempt-vs-result gap remains a separate change, see Bug 3 doc).
-    switch (toolName) {
-      case "Write": {
-        const input = toolInput as ToolInputMap["Write"] | undefined;
-        rawPath = input?.file_path || null;
-        content = typeof input?.content === "string" ? input.content : null;
-        break;
-      }
-      case "Edit": {
-        const input = toolInput as ToolInputMap["Edit"] | undefined;
-        rawPath = input?.file_path || null;
-        break;
-      }
-      case "MultiEdit": {
-        const input = toolInput as ToolInputMap["MultiEdit"] | undefined;
-        rawPath = input?.file_path || null;
-        break;
-      }
-      default:
-        return;
-    }
-
-    if (!rawPath) return;
+    const { paths, content } = fileToolTarget(toolName, toolInput);
+    if (paths.length === 0) return;
 
     if (!this.initialized) {
       throw new Error("CodonFileTracker.observeToolUse called before initialize()");
     }
 
-    // One question to the workspace, answered synchronously (the emit below
-    // must precede the tool's own event): is this path — normalized, inside
-    // the workspace, in the watched set, and not ignored or excluded — one
-    // the file tree would show? An event streams iff it would. Fail-closed:
-    // a verdict failure surfaces as a trackingError, and nothing is emitted.
-    const filePath = this.watched.admit(rawPath);
-    if (!filePath) return;
+    let emitted = false;
+    for (const rawPath of paths) {
+      // One question to the workspace, answered synchronously (the emit below
+      // must precede the tool's own event): is this path — normalized, inside
+      // the workspace, in the watched set, and not ignored or excluded — one
+      // the file tree would show? An event streams iff it would. Fail-closed:
+      // a verdict failure surfaces as a trackingError, and nothing is emitted.
+      const filePath = this.watched.admit(rawPath);
+      if (!filePath) continue;
+      this.emitToolUpdate(filePath, toolName === "Write", content, toolUseId);
+      emitted = true;
+    }
 
+    if (emitted) await this.emitFileTreeUpdate();
+  }
+
+  /** One watched file a tool call writes: created or modified, with its body. */
+  private emitToolUpdate(
+    filePath: string,
+    isWrite: boolean,
+    content: string | null,
+    toolUseId: string,
+  ): void {
     // What is on disk BEFORE the tool runs: absent means a Write creates it.
+    // A runtime in another process (omp) has usually run the tool by the
+    // time its call reaches us, so a Write that created the file finds it
+    // already there: a file this codon never saw, holding exactly what the
+    // Write carries, is the one the Write created.
     const existing = this.watched.read(filePath);
-    const action: WatchedFileUpdate["action"] =
-      toolName === "Write" && existing === null ? "created" : "modified";
-    if (content === null) content = existing?.content ?? "";
+    const created =
+      isWrite && (existing === null || (!this.seen.has(filePath) && existing.content === content));
+    this.seen.add(filePath);
 
     this.recentFileAccess = {
       path: filePath,
@@ -238,12 +234,10 @@ export class CodonFileTracker extends TypedEventEmitter<CodonFileTrackerEvents> 
     this.emit("fileUpdated", {
       path: filePath,
       filename: path.basename(filePath),
-      content,
-      action,
+      content: content ?? existing?.content ?? "",
+      action: created ? "created" : "modified",
       source: { kind: "tool_use", toolUseId },
     });
-
-    await this.emitFileTreeUpdate();
   }
 
   private async emitFileTreeUpdate(): Promise<void> {
@@ -256,4 +250,34 @@ export class CodonFileTracker extends TypedEventEmitter<CodonFileTrackerEvents> 
     const tree = await this.watched.tree();
     this.emit("fileTreeUpdated", { tree });
   }
+}
+
+/**
+ * The files a mutating tool call names, and the body it carries. `content`
+ * is null when the input does not carry the body (Edit/MultiEdit diffs, or a
+ * malformed Write): only then is the disk read. Presence-based, not
+ * truthiness-based: a Write of "" is a real body and must fingerprint as the
+ * empty string, never as the file's old contents. An edit names its file
+ * (`file_path`), or every file it touches (`file_paths`: omp's hashline
+ * patch, which may span several).
+ */
+function fileToolTarget(
+  toolName: ToolName,
+  toolInput: Record<string, unknown> | undefined,
+): { paths: string[]; content: string | null } {
+  const input = toolInput ?? {};
+  const named = nonEmptyStrings([input.file_path]);
+  if (toolName === "Write") {
+    return { paths: named, content: typeof input.content === "string" ? input.content : null };
+  }
+  const isEdit = toolName === "Edit" || toolName === "MultiEdit";
+  const paths = !isEdit ? [] : named.length > 0 ? named : nonEmptyStrings(input.file_paths);
+  return { paths, content: null };
+}
+
+/** The non-empty strings of a list; nothing for anything else. */
+function nonEmptyStrings(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string" && item !== "")
+    : [];
 }

@@ -1,5 +1,5 @@
 import type { ProbeRecord } from "../provider-probe.js";
-import type { ShimSelfTestResult } from "../types/types.js";
+import type { RunnerSelfTestResult } from "../types/types.js";
 import type { Logger } from "../utils.js";
 import type { ModelInfo } from "./internal/models-dev-schema.js";
 
@@ -60,8 +60,8 @@ export interface HarnessRow {
   input?: string[];
 }
 
-/** One self-test style check, kept for `--validate` output and run telemetry. */
-export type HarnessCheckStep = ShimSelfTestResult["checks"][number];
+/** One self-test style check a harness ran while confirming a model. */
+export type HarnessCheckStep = RunnerSelfTestResult["checks"][number];
 
 export type HarnessCheckResult =
   | {
@@ -99,9 +99,9 @@ export interface HarnessCheckOptions {
  * first whose `runs` is true wins ("pi/" forces Pi).
  */
 export interface HarnessModelCheck {
-  /** "claude-agent-sdk" and "pi" for codons; "ai-sdk" for sentinels (never a codon harness). */
+  /** "pi" for codons; "ai-sdk" for sentinels (never a codon harness). */
   readonly harness: string;
-  /** For messages: "the Claude Agent SDK", "Pi", "the AI SDK". */
+  /** For messages: "Pi", "the AI SDK". */
   readonly label: string;
   /** Every provider this harness can run (some only for some ids; see runs). */
   providers(): readonly string[];
@@ -132,8 +132,6 @@ export interface HarnessModelCheck {
     siblings: readonly ModelInfo[],
     logger?: Logger,
   ): Promise<{ ok: true; evidence: string } | { ok: false; reason: string }>;
-  /** Versions reported in run telemetry. */
-  info?(): { shim: { name: string; version: string }; agent: { name: string; version: string } };
   /** Refresh the harness's own catalog for the next run (runs only). */
   startBackgroundRefresh?(logger?: Logger): void;
 }

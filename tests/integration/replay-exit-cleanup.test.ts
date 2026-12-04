@@ -101,7 +101,6 @@ for (const mode of [
       {
         env: {
           ...process.env,
-          HANKWEAVE_TELEMETRY: "0",
           HANKWEAVE_TRACE_BRAINTRUST: "",
           HANKWEAVE_TRACE_LANGFUSE: "",
         },

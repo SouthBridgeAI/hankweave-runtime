@@ -32,21 +32,14 @@ const ROOT = path.resolve(import.meta.dir, "..");
  *                  (pi/openai-codex/gpt-5.6-luna unless noted)
  * - `e2e-heavy`    infrastructure-dependent or frontier-model: npm registry,
  *                  compiled binaries, frontier models. Minutes and cents.
- * - `e2e-marathon` deliberately hours and dollars. Never run by CI; a human
- *                  starts these. Separated from `e2e-heavy` so `--max-cost`
- *                  stays a genuine safety brake rather than a routine filter —
- *                  the runner treats a limit firing as a failed run, because a
- *                  suite silently not running is what this whole exercise is
- *                  about eliminating.
+ *
+ * There is no "marathon" tier any more: the context-exhaustion suite that
+ * justified it now reaches the real boundary in seconds (promptFile
+ * injection) and lives in `e2e-live`. `--max-cost` stays a genuine safety
+ * brake — the runner treats a limit firing as a failed run, because a suite
+ * silently not running is what this whole exercise is about eliminating.
  */
-export const ALL_TIERS = [
-  "unit",
-  "integration",
-  "e2e-offline",
-  "e2e-live",
-  "e2e-heavy",
-  "e2e-marathon",
-] as const;
+export const ALL_TIERS = ["unit", "integration", "e2e-offline", "e2e-live", "e2e-heavy"] as const;
 
 export type Tier = (typeof ALL_TIERS)[number];
 
@@ -91,13 +84,12 @@ export interface SuiteSpec {
    */
   optionalEnv?: string[];
   /**
-   * This suite reaches Anthropic over the raw HTTP API (pi provider,
-   * AI-SDK sentinels) — a Claude Code subscription login cannot serve it, so
-   * HW_INTERNAL_CLAUDE_LEGACY_AUTH must NOT satisfy its ANTHROPIC_API_KEY
-   * requirement: without the real key the suite skips instead of failing at
-   * the provider self-test.
+   * Allow access to the shared pi credential store (PI_CODING_AGENT_DIR or
+   * ~/.pi/agent). Independent of provider env keys and suite skip gates.
+   * Grants the whole store, which may contain Codex, Anthropic, both, or
+   * neither. Omit for keyless suites; they get an empty directory instead.
    */
-  needsRawAnthropicKey?: boolean;
+  usesPiAuthStore?: boolean;
   /** Extra env for the subprocess. */
   env?: Record<string, string>;
   /** `bun test --timeout`, per individual test. */
@@ -119,7 +111,7 @@ export interface SuiteSpec {
 /**
  * Every env var that can buy an LLM call, from `PROVIDER_DEFINITIONS`
  * (server/sentinels/provider-config.ts) and `PROVIDER_CREDENTIALS`
- * (server/pi-sdk-manager.ts), plus the removed `GOOGLE_API_KEY` alias which is
+ * (server/harness/pi/auth.ts), plus the removed `GOOGLE_API_KEY` alias which is
  * still set in plenty of shells.
  *
  * The runner deletes every one of these from a suite's environment unless the
@@ -131,6 +123,10 @@ export interface SuiteSpec {
  */
 export const PROVIDER_KEY_ENV_VARS = [
   "ANTHROPIC_API_KEY",
+  // Anthropic OAuth tokens: pi accepts a subscription token through either
+  // variable (and through ANTHROPIC_API_KEY itself) — they buy calls too.
+  "ANTHROPIC_OAUTH_TOKEN",
+  "ANTHROPIC_AUTH_TOKEN",
   "OPENAI_API_KEY",
   "GEMINI_API_KEY",
   "GOOGLE_API_KEY",
@@ -139,9 +135,8 @@ export const PROVIDER_KEY_ENV_VARS = [
   "DEEPSEEK_API_KEY",
   "OPENROUTER_API_KEY",
   "ZAI_API_KEY",
-  // Amazon Bedrock (pi's amazon-bedrock provider + the Agent SDK's
-  // CLAUDE_CODE_USE_BEDROCK mode). AWS_REGION is not listed: it selects a
-  // region but cannot buy a call on its own. BEDROCK_API_KEY is not read by
+  // Amazon Bedrock (pi's amazon-bedrock provider). AWS_REGION is not listed:
+  // it selects a region but cannot buy a call on its own. BEDROCK_API_KEY is not read by
   // product code, but the bedrock-auth suite maps it to
   // AWS_BEARER_TOKEN_BEDROCK — scrub it like the real thing.
   "AWS_BEARER_TOKEN_BEDROCK",
@@ -153,7 +148,8 @@ export const PROVIDER_KEY_ENV_VARS = [
   // (~/.pi/agent/auth.json, written by `pi login`). pi/openai-codex/* models
   // authenticate from that store, never from this variable — suites gate on
   // the marker so they skip cleanly when no credential exists. Stripped from
-  // suites that do not declare it, like any key.
+  // suites that do not declare it, like any key. Access to the shared store
+  // is granted separately through usesPiAuthStore.
   "CODEX_AUTH_JSON",
 ] as const;
 
@@ -197,16 +193,15 @@ export const SUITES: SuiteSpec[] = [
     files: ["tests/integration"],
     description: "Component wiring against mock LLM providers. Keyless by construction.",
     failureMeans:
-      "Harness wiring broke offline. The local-mock suites (pi-local-mock, claude-sdk-local-mock, " +
-      "*-context-exceeded-mock, *-compaction-mock) pin each harness's REAL live path against a " +
-      "local provider: a red usually means a manager/translation regression, or an SDK/pi " +
-      "dependency bump changed wire behavior — check whether the failing assertion is about " +
-      "what the mock RECEIVED (our side) or what the harness SURFACED (their side). Sentinel " +
+      "Harness wiring broke offline. The local-mock suites (pi-local-mock, " +
+      "pi-compaction-mock) pin the embedded pi runtime's REAL live " +
+      "path against a local provider: a red usually means a manager/translation regression, or " +
+      "a pi dependency bump changed wire behavior — check whether the failing assertion is " +
+      "about what the mock RECEIVED (our side) or what pi SURFACED (their side). Sentinel " +
       "files here exercise sentinel-manager event routing against mock LLMs.",
     suspects: [
-      "server/pi-sdk-manager.ts",
-      "server/claude-agent-sdk-manager.ts",
-      "server/pi-translation.ts",
+      "server/harness/pi/sdk-manager.ts",
+      "server/harness/pi/translation.ts",
       "server/sentinels",
     ],
     perTestTimeoutMs: 60_000,
@@ -220,15 +215,11 @@ export const SUITES: SuiteSpec[] = [
     id: "e2e-runtime-lock-agents",
     tier: "e2e-offline",
     files: ["tests/e2e/runtime-lock-agents-e2e.test.ts"],
-    description: "Lease takeover stops Claude subprocesses and Pi Bash commands; offline writers.",
+    description: "Lease takeover stops Pi Bash commands; offline writers.",
     failureMeans:
-      "A compromised runtime kept its SDK subprocess alive or released the successor's lock. " +
-      "Check synchronous child fencing and the command-scoped lease-loss exit path.",
-    suspects: [
-      "server/runtime-lock.ts",
-      "server/claude-agent-sdk-manager.ts",
-      "server/pi-sdk-manager.ts",
-    ],
+      "A compromised runtime kept its agent's tool subprocess alive or released the successor's " +
+      "lock. Check the Pi lease-loss abort hook and the command-scoped lease-loss exit path.",
+    suspects: ["server/runtime-lock.ts", "server/harness/pi/sdk-manager.ts"],
     perTestTimeoutMs: 90_000,
     suiteTimeoutSeconds: 120,
     estSeconds: 20,
@@ -266,8 +257,6 @@ export const SUITES: SuiteSpec[] = [
     // the checked-in and built fixtures in the four suites below.
     tier: "e2e-live",
     files: ["tests/e2e/replay-e2e.test.ts"],
-    // The recorded run drives anthropic/* through the pi provider's raw API.
-    needsRawAnthropicKey: true,
     description: "Records a live run, then proves replay reproduces it without a provider.",
     failureMeans:
       "The record-then-replay round trip broke. A failure while RECORDING is a live runtime " +
@@ -276,10 +265,11 @@ export const SUITES: SuiteSpec[] = [
       "don't catch. Check which half failed first.",
     suspects: [
       "server/replay.ts",
-      "server/replay-process-manager.ts",
-      "server/claude-log-parser.ts",
+      "server/harness/replay-process-manager.ts",
+      "server/harness/codon-log-parser.ts",
     ],
     needsEnv: ANTHROPIC_GEMINI_CODEX,
+    usesPiAuthStore: true,
     // Recorded logs carry the original run's inter-message gaps, which replay
     // faithfully re-waits; the cap collapses them. This suite keeps timestamped
     // pacing exercised — it asserts replay duration tracks the recording.
@@ -301,6 +291,7 @@ export const SUITES: SuiteSpec[] = [
       "magnitude by construction.",
     suspects: ["server/budget.ts", "server/execution-thread.ts", "server/execution-setup.ts"],
     needsEnv: CODEX,
+    usesPiAuthStore: true,
     perTestTimeoutMs: 600_000,
     suiteTimeoutSeconds: 1200,
     estSeconds: 30,
@@ -338,35 +329,12 @@ export const SUITES: SuiteSpec[] = [
     suspects: [
       "server/hankweave-runtime.ts",
       "server/budget.ts",
-      "server/replay-process-manager.ts",
+      "server/harness/replay-process-manager.ts",
     ],
     env: { HANKWEAVE_REPLAY_SPEED_MS: "0" },
     perTestTimeoutMs: 180_000,
     suiteTimeoutSeconds: 600,
     estSeconds: 6,
-    estCostUsd: 0,
-  },
-  {
-    id: "e2e-replay-context-exceeded",
-    tier: "e2e-offline",
-    files: ["tests/e2e/replay-context-exceeded-loop-e2e.test.ts"],
-    description:
-      "terminateOn:contextExceeded loop termination (both detector patterns) through replay — " +
-      "the runtime half of what the live marathon proves, free. See intermediates/54.",
-    failureMeans:
-      "The exhaustion signal no longer terminates contextExceeded loops through the state " +
-      "machine: isContextExceeded detection (types.ts), planner loop-termination priority, or " +
-      "handleCodonComplete's status ordering regressed. The offline half of the marathon pair.",
-    suspects: [
-      "server/types/types.ts",
-      "server/execution-planner.ts",
-      "server/hankweave-runtime.ts",
-      "server/base-process-manager.ts",
-    ],
-    env: { HANKWEAVE_REPLAY_SPEED_MS: "0" },
-    perTestTimeoutMs: 180_000,
-    suiteTimeoutSeconds: 600,
-    estSeconds: 13,
     estCostUsd: 0,
   },
   {
@@ -388,6 +356,34 @@ export const SUITES: SuiteSpec[] = [
     estCostUsd: 0,
   },
   {
+    id: "e2e-codon-runtimes",
+    tier: "e2e-offline",
+    files: ["tests/e2e/codon-runtimes-e2e.test.ts"],
+    description:
+      "The same two-codon hank through the real headless CLI on pi and on omp " +
+      "(HANKWEAVE_OMP): a scripted local mock drives each runtime's own write/read/edit tools. " +
+      "Keyless. The omp half and the comparison need HANKWEAVE_TEST_OMP (CI's setup-omp sets " +
+      "it); without it they report as skipped and the pi half still runs.",
+    failureMeans:
+      "pi and omp stopped behaving alike for a hank author. Read the failing test's name: " +
+      "validation refusing the model (OmpModelCheck reading a different env than codons), the " +
+      "edit not landing or not journaled as file.updated (omp's hashline edit → file_paths, " +
+      "or the tracker's created/modified call for a runtime that reports a tool after running " +
+      "it), a continue-previous codon not resuming its session, or the codon log's tool names " +
+      "or usage diverging. A red on omp only after an omp bump: compare the mock's request " +
+      "tools (schema of edit/read/write) with the new release.",
+    suspects: [
+      "server/harness/omp/rpc-manager.ts",
+      "server/harness/omp/model-check.ts",
+      "server/codon-file-tracker.ts",
+      "server/harness/pi/sdk-manager.ts",
+    ],
+    perTestTimeoutMs: 240_000,
+    suiteTimeoutSeconds: 600,
+    estSeconds: 20,
+    estCostUsd: 0,
+  },
+  {
     id: "e2e-error-classification",
     tier: "e2e-offline",
     files: ["tests/e2e/error-classification-replay-e2e.test.ts"],
@@ -397,7 +393,11 @@ export const SUITES: SuiteSpec[] = [
       "An API error classifies differently (retriable flipped, or a new wording fell into the " +
       "wrong bucket) or resolveFailurePolicy routes the classified reason to the wrong action " +
       "(retry/ignore/abort). Start at classifyApiErrorText and the failing error's exact text.",
-    suspects: ["server/error-classification.ts", "server/hankweave-runtime.ts"],
+    suspects: [
+      "server/harness/failure-classification.ts",
+      "server/error-classification.ts",
+      "server/hankweave-runtime.ts",
+    ],
     env: { HANKWEAVE_REPLAY_SPEED_MS: "0" },
     perTestTimeoutMs: 180_000,
     suiteTimeoutSeconds: 600,
@@ -457,6 +457,7 @@ export const SUITES: SuiteSpec[] = [
       "fallback in shutdown().",
     suspects: ["server/hankweave-runtime.ts"],
     needsEnv: CODEX,
+    usesPiAuthStore: true,
     perTestTimeoutMs: 300_000,
     suiteTimeoutSeconds: 900,
     estSeconds: 60,
@@ -476,6 +477,7 @@ export const SUITES: SuiteSpec[] = [
     // (credential from pi's store), and several tests run them to completion;
     // its anthropic-modeled sentinels also need the Anthropic key.
     needsEnv: ANTHROPIC_CODEX,
+    usesPiAuthStore: true,
     perTestTimeoutMs: 300_000,
     suiteTimeoutSeconds: 1200,
     estSeconds: 220,
@@ -486,18 +488,15 @@ export const SUITES: SuiteSpec[] = [
     tier: "e2e-live",
     files: ["tests/e2e/happy-path-e2e.test.ts"],
     description:
-      "The broad sweep: checkpoints, events, file tracking, cost, telemetry, cleanup (43 test groups).",
+      "The broad sweep: checkpoints, events, file tracking, cost, cleanup (43 test groups).",
     failureMeans:
       "The broad live contract sweep failed — check WHICH group: checkpoints/events/files/cost " +
       "groups are runtime contracts (real regressions); model-output groups are quarantined " +
       "behind isNonAnthropicModel hatches, so 'model produced X' flakes should already be " +
       "impossible. The most model-quality-coupled suite in the tier.",
-    suspects: [
-      "server/hankweave-runtime.ts",
-      "server/workspace/git-storage.ts",
-      "server/telemetry",
-    ],
+    suspects: ["server/hankweave-runtime.ts", "server/workspace/git-storage.ts"],
     needsEnv: ANTHROPIC_CODEX,
+    usesPiAuthStore: true,
     perTestTimeoutMs: 600_000,
     suiteTimeoutSeconds: 2400,
     estSeconds: 60,
@@ -518,6 +517,7 @@ export const SUITES: SuiteSpec[] = [
       "server/cleanup-command.ts",
     ],
     needsEnv: ANTHROPIC_CODEX,
+    usesPiAuthStore: true,
     perTestTimeoutMs: 600_000,
     suiteTimeoutSeconds: 2400,
     estSeconds: 85,
@@ -528,10 +528,10 @@ export const SUITES: SuiteSpec[] = [
     id: "e2e-loop",
     tier: "e2e-live",
     files: ["tests/e2e/loop-test-e2e.test.ts"],
-    description: "Loop expansion, rig failures, iteration telemetry, archive/restore on rollback.",
+    description: "Loop expansion, rig failures, iteration events, archive/restore on rollback.",
     failureMeans:
       "Loop machinery broke live: iteration expansion, rig-failure policy inside loops, " +
-      "iteration telemetry, or archive/restore interaction with rollback. The critical live " +
+      "iteration events, or archive/restore interaction with rollback. The critical live " +
       "path (~6 min). Expansion/planning reds → execution-planner/state-manager; rig reds → " +
       "runtime rig setup.",
     suspects: [
@@ -540,6 +540,7 @@ export const SUITES: SuiteSpec[] = [
       "server/hankweave-runtime.ts",
     ],
     needsEnv: ANTHROPIC_CODEX,
+    usesPiAuthStore: true,
     perTestTimeoutMs: 600_000,
     suiteTimeoutSeconds: 2400,
     estSeconds: 450,
@@ -552,10 +553,11 @@ export const SUITES: SuiteSpec[] = [
     description: "exhaustWithPrompt extension loop and maxExtensions ceiling.",
     failureMeans:
       "exhaustWithPrompt extension broke: extension re-prompting, the maxExtensions ceiling, or " +
-      "stopping at context exhaustion. shouldExtendCodon (codon-runner) and SDK session resume " +
+      "stopping at context exhaustion. shouldExtendCodon (codon-runner) and pi session resume " +
       "are the moving parts.",
-    suspects: ["server/codon-runner.ts", "server/claude-agent-sdk-manager.ts"],
+    suspects: ["server/codon-runner.ts", "server/harness/pi/sdk-manager.ts"],
     needsEnv: ANTHROPIC_CODEX,
+    usesPiAuthStore: true,
     perTestTimeoutMs: 600_000,
     suiteTimeoutSeconds: 1800,
     estSeconds: 115,
@@ -565,11 +567,6 @@ export const SUITES: SuiteSpec[] = [
     id: "e2e-sentinel-integration",
     tier: "e2e-live",
     files: ["tests/e2e/sentinel-integration-e2e.test.ts"],
-    // Sentinels call Anthropic's raw HTTP API (AI SDK) with no in-test key
-    // guard — a subscription login cannot serve them. (A machine with only
-    // HANKWEAVE_SENTINEL_ANTHROPIC_API_KEY loses this suite under legacy
-    // auth; honest gating over accidental coverage.)
-    needsRawAnthropicKey: true,
     description: "Sentinel load/trigger/output/unload lifecycle against a live codon.",
     failureMeans:
       "Sentinel lifecycle against a live codon broke: load/unload ordering, trigger firing, or " +
@@ -577,6 +574,7 @@ export const SUITES: SuiteSpec[] = [
       "culprit; sentinel LLM calls themselves are real and can also fail on provider outage.",
     suspects: ["server/sentinels", "server/hankweave-runtime.ts"],
     needsEnv: ANTHROPIC_CODEX,
+    usesPiAuthStore: true,
     perTestTimeoutMs: 600_000,
     suiteTimeoutSeconds: 1800,
     estSeconds: 30,
@@ -611,6 +609,7 @@ export const SUITES: SuiteSpec[] = [
       "codon config and rig command execution regressed.",
     suspects: ["server/hankweave-runtime.ts", "server/utils.ts"],
     needsEnv: CODEX,
+    usesPiAuthStore: true,
     perTestTimeoutMs: 300_000,
     suiteTimeoutSeconds: 900,
     estSeconds: 10,
@@ -630,6 +629,7 @@ export const SUITES: SuiteSpec[] = [
     // store, so the CODEX_AUTH_JSON marker must be present. Verified the hard
     // way — this suite failed under enforcement with only ANTHROPIC declared.
     needsEnv: CODEX,
+    usesPiAuthStore: true,
     perTestTimeoutMs: 300_000,
     suiteTimeoutSeconds: 900,
     estSeconds: 10,
@@ -646,6 +646,7 @@ export const SUITES: SuiteSpec[] = [
       "resolution changed.",
     suspects: ["server/execution-setup.ts", "server/index.ts"],
     needsEnv: CODEX,
+    usesPiAuthStore: true,
     perTestTimeoutMs: 300_000,
     suiteTimeoutSeconds: 1200,
     estSeconds: 30,
@@ -713,35 +714,60 @@ export const SUITES: SuiteSpec[] = [
     files: ["tests/e2e/hw-trace-resume-e2e.test.ts"],
     description: "Trace upload fires on SIGTERM and again when the resumed run completes.",
     failureMeans:
-      "Trace upload stopped firing on SIGTERM or on resumed-run completion — telemetry " +
-      "shutdown-path wiring (uploadTrace) or resume detection regressed.",
-    suspects: ["server/telemetry", "server/hankweave-runtime.ts"],
+      "Trace upload stopped firing on SIGTERM or on resumed-run completion — " +
+      "shutdown-path wiring or resume detection regressed.",
+    suspects: ["server/hankweave-runtime.ts"],
     needsEnv: ANTHROPIC_CODEX,
+    usesPiAuthStore: true,
     perTestTimeoutMs: 300_000,
     suiteTimeoutSeconds: 900,
     estSeconds: 85,
     estCostUsd: 0.05,
   },
   {
-    id: "e2e-sdk-session",
-    // Moved out of the integration tier, where these files ran real Sonnet
-    // sessions ("Say Hello…", a 500-word essay) under a banner of "mock
-    // providers, no network" — on every CI push, on three OSes.
+    id: "e2e-pi-session",
+    // Moved out of the integration tier, where this file ran real sessions
+    // under a banner of "mock providers, no network" — on every CI push, on
+    // three OSes. Was e2e-sdk-session until the Claude Agent SDK half was
+    // removed (intermediates/71).
     tier: "e2e-live",
-    files: ["tests/e2e/claude-sdk-session-e2e.test.ts", "tests/e2e/pi-sdk-session-e2e.test.ts"],
-    description: "SDK manager session contracts (continuation ids, teardown) against live APIs.",
+    files: ["tests/e2e/pi-sdk-session-e2e.test.ts"],
+    description: "Pi manager session contracts (continuation ids, teardown) against live APIs.",
     failureMeans:
-      "SDK session contracts broke against live APIs: continuation/session id capture, resume, " +
-      "or teardown in one of the two managers. If the offline local-mock suites are green, the " +
-      "LIVE session semantics drifted (SDK bump or provider change).",
-    suspects: ["server/claude-agent-sdk-manager.ts", "server/pi-sdk-manager.ts"],
-    // The claude half runs the Claude Agent SDK (sonnet, Anthropic key); the pi
-    // half runs pi/openai-codex/gpt-5.6-luna sessions from pi's store.
-    needsEnv: ANTHROPIC_CODEX,
+      "Pi session contracts broke against live APIs: continuation/session id capture, resume, " +
+      "or teardown. If the offline local-mock suites are green, the LIVE session semantics " +
+      "drifted (pi bump or provider change).",
+    suspects: ["server/harness/pi/sdk-manager.ts"],
+    // Runs pi/openai-codex/gpt-5.6-luna sessions from pi's store.
+    needsEnv: CODEX,
+    usesPiAuthStore: true,
     perTestTimeoutMs: 300_000,
     suiteTimeoutSeconds: 1200,
-    estSeconds: 30,
-    estCostUsd: 0.03,
+    estSeconds: 15,
+    estCostUsd: 0,
+  },
+  {
+    id: "e2e-anthropic-oauth-session",
+    // Local-only by policy (intermediates/71 §A12): CI carries no Anthropic
+    // OAuth credential, because pi refreshes a token within five minutes of
+    // expiry and that rotation invalidates every other copy of the refresh
+    // token. The file self-skips unless HW_TEST_ANTHROPIC_OAUTH=1.
+    tier: "e2e-live",
+    files: ["tests/e2e/anthropic-oauth-session-e2e.test.ts"],
+    description:
+      "Anthropic codons on pi with NO API key: a stored pi OAuth credential, and ANTHROPIC_OAUTH_TOKEN " +
+      "via codon.env, each running a fresh + continueFromPrevious pair. Gated on HW_TEST_ANTHROPIC_OAUTH=1.",
+    failureMeans:
+      "The pi OAuth path for Anthropic broke: checkAuth preflight, OAuth-token injection from the " +
+      "codon env, or session resume across the pair. Red with HW_TEST_ANTHROPIC_OAUTH set and a " +
+      "valid pi login means a pi-sdk-manager auth regression (or a revoked/expired login).",
+    suspects: ["server/harness/pi/sdk-manager.ts"],
+    optionalEnv: ["ANTHROPIC_OAUTH_TOKEN"],
+    usesPiAuthStore: true,
+    perTestTimeoutMs: 300_000,
+    suiteTimeoutSeconds: 1200,
+    estSeconds: 60,
+    estCostUsd: 0,
   },
 
   // ── e2e-heavy ───────────────────────────────────────────────────────
@@ -757,6 +783,7 @@ export const SUITES: SuiteSpec[] = [
       "model string) — model validation/override path in config loading.",
     suspects: ["server/config.ts", "server/config-validation"],
     needsEnv: CODEX,
+    usesPiAuthStore: true,
     perTestTimeoutMs: 600_000,
     suiteTimeoutSeconds: 1800,
     estSeconds: 60,
@@ -790,22 +817,20 @@ export const SUITES: SuiteSpec[] = [
     tier: "e2e-live",
     files: ["tests/e2e/bedrock-auth-e2e.test.ts"],
     description:
-      "AWS Bedrock acceptance matrix: the 3-codon bedrock hank (haiku via Agent SDK, haiku " +
-      "via pi/ override, DeepSeek V3.2 via pi) under each auth scheme — key pair, AWS_PROFILE " +
-      "(derived), bearer token — plus a no-credentials negative control. Scheme cells " +
-      "self-skip when their source credential is absent.",
+      "AWS Bedrock acceptance matrix: the 3-codon bedrock hank (haiku unprefixed, haiku via " +
+      "the explicit pi/ spelling, DeepSeek V3.2 — all on pi's amazon-bedrock provider) under " +
+      "each auth scheme — key pair, AWS_PROFILE (derived), bearer token — plus a " +
+      "no-credentials negative control. Scheme cells self-skip when their source credential " +
+      "is absent.",
     failureMeans:
-      "A Bedrock auth scheme or runtime routing broke. Check WHICH cell: one scheme failing " +
-      "with the others green points at that credential path (or an expired/rotated key); the " +
-      "agent-sdk codon alone failing points at the CLAUDE_CODE_USE_BEDROCK env passthrough or " +
-      "routing carve-out; pi codons alone at the pi bedrock provider registration; the " +
-      "negative control PASSING means credential isolation leaked and every green cell is " +
-      "meaningless.",
+      "A Bedrock auth scheme or routing broke. Check WHICH cell: one scheme failing with the " +
+      "others green points at that credential path (or an expired/rotated key); every codon " +
+      "failing points at the pi bedrock provider registration; the negative control PASSING " +
+      "means credential isolation leaked and every green cell is meaningless.",
     suspects: [
       "server/config-validation/model-validator.ts",
-      "server/claude-agent-sdk-manager.ts",
-      "server/pi-sdk-manager.ts",
-      "server/error-classification.ts",
+      "server/harness/pi/sdk-manager.ts",
+      "server/harness/failure-classification.ts",
     ],
     // Cells self-skip on missing creds; nothing is hard-required.
     optionalEnv: [
@@ -823,22 +848,21 @@ export const SUITES: SuiteSpec[] = [
     id: "e2e-init-command",
     tier: "e2e-heavy",
     files: ["tests/e2e/init-command-e2e.test.ts"],
-    // The generated hank pins anthropic/claude-haiku-4-5 (pi provider raw API).
-    needsRawAnthropicKey: true,
     description:
       "`hankweave init` scaffolding, direct execution, then pack and positional bundle execution. Needs Anthropic + Gemini + Codex.",
     failureMeans:
-      "`hankweave init` scaffolding or the generated hank stopped running end to end — wizard " +
+      "`hankweave init` scaffolding or the generated hank stopped running end to end — init " +
       "templates, packaging/registry surface, or the scaffolded config drifted from current " +
       "schema requirements; bundle verification, extraction, metadata or byte preservation regressed.",
     suspects: [
-      "server/wizard",
+      "server/init-command.ts",
       "server/pack",
       "server/bundle-resolver.ts",
       "server/index.ts",
       "schemas",
     ],
     needsEnv: ANTHROPIC_GEMINI_CODEX,
+    usesPiAuthStore: true,
     perTestTimeoutMs: 900_000,
     suiteTimeoutSeconds: 2400,
     estSeconds: 150,
@@ -846,31 +870,35 @@ export const SUITES: SuiteSpec[] = [
   },
   {
     id: "e2e-context-exhaustion",
-    tier: "e2e-marathon",
-    files: ["tests/long-running/context-exhaustion-e2e.test.ts"],
+    tier: "e2e-live",
+    files: ["tests/e2e/context-exhaustion-e2e.test.ts"],
     description:
-      "Ground truth at the real 200k boundary, and the live half of the compaction on/off pair " +
+      "Ground truth at the real context boundary of pi/openai-codex/gpt-5.6-luna (~1M input " +
+      "tokens, not the catalog's 272k), and the live half of the compaction on/off pair " +
       "(intermediates/55): test 1 runs the default (compaction OFF) and must terminate its " +
-      "contextExceeded loop on the provider/SDK overflow with zero compact_boundary lines; " +
-      "test 2 opts in (autoCompact: true) and its iterationLimit loop must cross the boundary " +
-      "via real compaction. Ingestion-based — see intermediates/54 for why generation could " +
-      "never reach the window.",
+      "contextExceeded loop on the provider overflow with zero compact_boundary lines; test 2 " +
+      "opts in (autoCompact: true) and its iterationLimit loop must cross pi's compaction " +
+      "threshold via real compaction. Bulk is injected through a ~520k/150k-token promptFile, " +
+      "so each test is two or three requests.",
     failureMeans:
-      "The real 200k boundary stopped behaving as pinned. If the offline compaction/overflow " +
-      "mocks are green, the LIVE provider/SDK shape drifted from the pinned wording (SDK bump, " +
+      "The real boundary stopped behaving as pinned. If the offline compaction/overflow " +
+      "mocks are green, the LIVE provider/pi shape drifted from the pinned wording (pi bump, " +
       "API change) — re-probe before touching runtime code. Test 1 red → default-off overflow " +
-      "termination; test 2 red → autoCompact opt-in absorption. ~$1.6/run, human-started.",
+      "termination; test 2 red → autoCompact opt-in absorption. Spend is subscription usage " +
+      "valued at gpt-5.6-luna token prices (~2.5M prompt tokens).",
     suspects: [
-      "server/types/types.ts",
-      "server/claude-agent-sdk-manager.ts",
+      "server/harness/process-manager.ts",
+      "server/harness/pi/sdk-manager.ts",
       "server/codon-runner.ts",
     ],
-    needsEnv: ANTHROPIC,
-    env: { LONG_TESTS: "true" },
-    perTestTimeoutMs: 900_000,
-    suiteTimeoutSeconds: 1800,
-    estSeconds: 210,
-    estCostUsd: 1.55,
+    needsEnv: CODEX,
+    usesPiAuthStore: true,
+    perTestTimeoutMs: 600_000,
+    suiteTimeoutSeconds: 1200,
+    estSeconds: 60,
+    // Codex-only: subscription usage, no API budget (the runner values it at
+    // gpt-5.6-luna token prices after the fact, ~$0.5 over ~2.5M prompt tokens).
+    estCostUsd: 0,
   },
 ];
 

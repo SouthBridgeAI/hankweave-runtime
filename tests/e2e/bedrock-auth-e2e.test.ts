@@ -4,10 +4,11 @@
  * intermediates/57-bedrock-support/research.md, "Acceptance criteria").
  *
  * One hank (tests/config/test-bedrock-auth.config.json) exercises both
- * runtimes and both model families per run:
- *   haiku-agent-sdk  — Anthropic-on-Bedrock, unprefixed → Claude Agent SDK
- *   haiku-pi         — same model, explicit pi/ override → pi
- *   deepseek-pi      — non-Anthropic Bedrock model → pi
+ * model spellings and both model families per run, all on pi's
+ * amazon-bedrock provider (the only runtime):
+ *   haiku-bedrock    — Anthropic-on-Bedrock, unprefixed (registry-resolved)
+ *   haiku-pi         — same model, explicit verbatim pi/ spelling
+ *   deepseek-pi      — non-Anthropic Bedrock model
  *
  * The run is repeated once per credential scheme, with EVERY other credential
  * source stripped so a green cell can only come from the scheme under test:
@@ -43,41 +44,36 @@ const REGION = process.env.AWS_REGION ?? "us-east-1";
  * executable to run the matrix against it instead of `bun server/index.ts` —
  * the compiled shape is what catches lazy-import registration bugs (pi loads
  * its bedrock provider through a bundler-opaque specifier; see
- * setBedrockProviderModule in server/pi-sdk-manager.ts).
+ * setBedrockProviderModule in server/harness/pi/sdk-manager.ts).
  */
 const BINARY_PATH = process.env.HANKWEAVE_BEDROCK_TEST_BINARY;
 const commandOverride = BINARY_PATH ? { command: path.resolve(BINARY_PATH), args: [] } : undefined;
 
-/** codon id → substring the codon log's system-init `model` field must carry.
- * The Agent SDK reports the bare Bedrock id; pi reports the "amazon-bedrock/…"
- * pi model string — which is exactly the routing assertion. */
+/** codon id → the codon log's system-init `model` field. pi reports the
+ * "amazon-bedrock/…" pi model string for every spelling — which is exactly
+ * the routing assertion (both spellings land on pi's bedrock provider). */
 const EXPECTED_CODONS: Array<{ id: string; logFile: string; initModel: string }> = [
   {
-    id: "haiku-agent-sdk",
-    logFile: "haiku-agent-sdk-claude.log",
-    initModel: "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+    id: "haiku-bedrock",
+    logFile: "haiku-bedrock-codon.log",
+    initModel: "amazon-bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
   },
   {
     id: "haiku-pi",
-    logFile: "haiku-pi-claude.log",
+    logFile: "haiku-pi-codon.log",
     initModel: "amazon-bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
   },
   {
     id: "deepseek-pi",
-    logFile: "deepseek-pi-claude.log",
+    logFile: "deepseek-pi-codon.log",
     // deepseek.v3.2, not R1: R1 on Bedrock rejects toolConfig ("This model
     // doesn't support tool use") so it can never serve a coding-agent codon.
     initModel: "amazon-bedrock/deepseek.v3.2",
   },
 ];
 
-/** Every env var that could smuggle AWS credentials into a cell — including
- * the Agent-managed gateway pair: a host-configured
- * CLAUDE_CODE_SKIP_BEDROCK_AUTH would pass preflight (and route the child to
- * a credential-holding gateway) with no scheme credentials at all. */
+/** Every env var that could smuggle AWS credentials into a cell. */
 const AWS_CREDENTIAL_VARS = [
-  "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
-  "ANTHROPIC_BEDROCK_BASE_URL",
   "AWS_BEARER_TOKEN_BEDROCK",
   "AWS_ACCESS_KEY_ID",
   "AWS_SECRET_ACCESS_KEY",
@@ -104,13 +100,6 @@ const BEARER_TOKEN = process.env.AWS_BEARER_TOKEN_BEDROCK ?? process.env.BEDROCK
 
 const schemeTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bedrock-auth-e2e-"));
 
-// Empty Claude config dir per suite: the real user settings.json may define
-// awsAuthRefresh/awsCredentialExport helpers, which preflight (and the Agent
-// SDK child) would accept as a credential source outside the scheme under
-// test.
-const claudeConfigDir = path.join(schemeTmpDir, "claude-config");
-fs.mkdirSync(claudeConfigDir);
-
 // The profile scheme writes the real long-lived key pair into
 // derived-credentials under this dir — never leave that on disk, pass or fail.
 afterAll(() => {
@@ -131,7 +120,6 @@ function schemeEnv(inject: Record<string, string>): {
     AWS_EC2_METADATA_DISABLED: "true",
     AWS_SHARED_CREDENTIALS_FILE: path.join(schemeTmpDir, "no-such-credentials"),
     AWS_CONFIG_FILE: path.join(schemeTmpDir, "no-such-config"),
-    CLAUDE_CONFIG_DIR: claudeConfigDir,
     ...inject,
   };
   return { env, unsetEnv: AWS_CREDENTIAL_VARS.filter((key) => !(key in env)) };
@@ -207,9 +195,9 @@ async function runSchemeToCompletion(
     }
 
     // Sentinel assertion: the bedrock-probe sentinel (attached to the
-    // haiku-agent-sdk codon) runs its LLM calls through the AI SDK
-    // amazon-bedrock provider — a third code path independent of both codon
-    // runtimes. Its continuous log existing and holding at least one entry
+    // haiku-bedrock codon) runs its LLM calls through the AI SDK
+    // amazon-bedrock provider — a second code path independent of the codon
+    // runtime. Its continuous log existing and holding at least one entry
     // proves a Bedrock-hosted sentinel model actually fired under this
     // credential scheme; for codon-only schemes the log's ABSENCE proves the
     // sentinel was skipped without harming the run.
@@ -234,9 +222,8 @@ async function runSchemeToCompletion(
       console.log(`  ✓ [${schemeName}] sentinel bedrock-probe skipped (codon-only credentials)`);
     }
 
-    // Routing assertion: the system-init `model` in each codon log proves
-    // which runtime ran it (bare Bedrock id = Agent SDK; amazon-bedrock/… =
-    // pi model string).
+    // Routing assertion: the system-init `model` in each codon log is pi's
+    // "amazon-bedrock/…" model string for both spellings of the haiku model.
     const runFolder = path.join(executionPath, ".hankweave", "runs", currentRun.runId);
     for (const { logFile, initModel } of EXPECTED_CODONS) {
       const logPath = path.join(runFolder, logFile);
@@ -319,7 +306,8 @@ describe("Bedrock auth-scheme acceptance matrix", () => {
     expect(startupError).toBeInstanceOf(ServerLaunchError);
     const stderr = (startupError as ServerLaunchError).stderr;
     expect(stderr).toContain("Invalid model 'amazon-bedrock/");
-    expect(stderr).toContain("No AWS credentials found for Bedrock");
+    // Pi's credential check (checkPiModel), now the only harness check.
+    expect(stderr).toContain("No AWS credentials visible to pi for Bedrock");
     expect(stderr).toContain("AWS_BEARER_TOKEN_BEDROCK");
   }, 600_000);
 });

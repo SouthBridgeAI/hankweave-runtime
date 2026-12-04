@@ -1,10 +1,8 @@
 import { z } from "zod";
-import {
-  type ClientCommand,
-  clientCommandSchema,
-  type ServerEvent,
-  serverEventSchema,
-} from "./event-schemas.js";
+import { clientCommandSchema, type ServerEvent, serverEventSchema } from "./event-schemas.js";
+
+/** The client→server wire shape this log format records. */
+type ClientCommand = z.infer<typeof clientCommandSchema>;
 
 /**
  * WebSocket log entry schema for JSONL logging.

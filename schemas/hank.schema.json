@@ -1301,7 +1301,7 @@
                     "type": "integer",
                     "exclusiveMinimum": 0,
                     "maximum": 1800,
-                    "description": "Max seconds between agent events before the session aborts (idle timeout). Overrides hank-level and runtime defaults. If unset, falls back to hank override, runtime config, or the built-in default (180s for Anthropic models via the Claude SDK, 120s for other providers via the embedded Pi SDK). An idle-timeout abort is a retriable failure, so onFailure: 'retry' applies."
+                    "description": "Max seconds between agent events before the session aborts (idle timeout). Overrides hank-level and runtime defaults. If unset, falls back to hank override, runtime config, or the built-in default (120s for every provider; while a tool call is in flight the floor is 300s). An idle-timeout abort is a retriable failure, so onFailure: 'retry' applies."
                   },
                   "budget": {
                     "type": "object",
@@ -2444,7 +2444,7 @@
                           "type": "integer",
                           "exclusiveMinimum": 0,
                           "maximum": 1800,
-                          "description": "Max seconds between agent events before the session aborts (idle timeout). Overrides hank-level and runtime defaults. If unset, falls back to hank override, runtime config, or the built-in default (180s for Anthropic models via the Claude SDK, 120s for other providers via the embedded Pi SDK). An idle-timeout abort is a retriable failure, so onFailure: 'retry' applies."
+                          "description": "Max seconds between agent events before the session aborts (idle timeout). Overrides hank-level and runtime defaults. If unset, falls back to hank override, runtime config, or the built-in default (120s for every provider; while a tool call is in flight the floor is 300s). An idle-timeout abort is a retriable failure, so onFailure: 'retry' applies."
                         },
                         "budget": {
                           "type": "object",

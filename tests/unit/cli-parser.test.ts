@@ -279,22 +279,6 @@ describe("parseCliArgs", () => {
     expect(result.dataPath).toBeUndefined();
   });
 
-  test("hankweave --anthropic-base-url https://api.example.com", () => {
-    const args = ["--anthropic-base-url", "https://api.example.com"];
-    const result = parseCliArgs(args);
-    expect(result.anthropicBaseUrl).toBe("https://api.example.com");
-    expect(result.hankPath).toBeUndefined();
-    expect(result.dataPath).toBeUndefined();
-  });
-
-  test("hankweave --anthropic-base-url=https://api.example.com/v1 (deprecated syntax)", () => {
-    const args = ["--anthropic-base-url=https://api.example.com/v1"];
-    const result = parseCliArgs(args);
-    expect(result.anthropicBaseUrl).toBe("https://api.example.com/v1");
-    expect(result.hankPath).toBeUndefined();
-    expect(result.dataPath).toBeUndefined();
-  });
-
   test("hankweave --no-autostart", () => {
     const args = ["--no-autostart"];
     const result = parseCliArgs(args);
@@ -308,40 +292,6 @@ describe("parseCliArgs", () => {
     const result = parseCliArgs(args);
     expect(result.autostart).toBe(false);
     expect(result.port).toBe(8080);
-    expect(result.hankPath).toBeUndefined();
-    expect(result.dataPath).toBeUndefined();
-  });
-
-  test("hankweave --proxy", () => {
-    const args = ["--proxy"];
-    const result = parseCliArgs(args);
-    expect(result.withoutProxy).toBe(false);
-    expect(result.hankPath).toBeUndefined();
-    expect(result.dataPath).toBeUndefined();
-  });
-
-  test("hankweave --without-proxy", () => {
-    const args = ["--without-proxy"];
-    const result = parseCliArgs(args);
-    expect(result.withoutProxy).toBe(true);
-    expect(result.hankPath).toBeUndefined();
-    expect(result.dataPath).toBeUndefined();
-  });
-
-  test("hankweave --proxy --without-proxy (--without-proxy wins)", () => {
-    const args = ["--proxy", "--without-proxy"];
-    const result = parseCliArgs(args);
-    // Implementation uses includes(), --without-proxy is checked last in code
-    expect(result.withoutProxy).toBe(true);
-    expect(result.hankPath).toBeUndefined();
-    expect(result.dataPath).toBeUndefined();
-  });
-
-  test("hankweave --without-proxy --proxy (--without-proxy still wins)", () => {
-    const args = ["--without-proxy", "--proxy"];
-    const result = parseCliArgs(args);
-    // Implementation uses includes(), not arg order, so --without-proxy wins
-    expect(result.withoutProxy).toBe(true);
     expect(result.hankPath).toBeUndefined();
     expect(result.dataPath).toBeUndefined();
   });
@@ -444,16 +394,13 @@ describe("parseCliArgs", () => {
     expect(() => parseCliArgs(args)).toThrow("requires a value");
   });
 
-  test("hankweave --port 9090 --model anthropic/claude-opus-4-6 --anthropic-base-url https://api.example.com --no-autostart --proxy --idle-timeout 120 --shim-idle-timeout 45", () => {
+  test("hankweave --port 9090 --model anthropic/claude-opus-4-6 --no-autostart --idle-timeout 120 --shim-idle-timeout 45", () => {
     const args = [
       "--port",
       "9090",
       "--model",
       "anthropic/claude-opus-4-6",
-      "--anthropic-base-url",
-      "https://api.example.com",
       "--no-autostart",
-      "--proxy",
       "--idle-timeout",
       "120",
       "--shim-idle-timeout",
@@ -463,9 +410,7 @@ describe("parseCliArgs", () => {
 
     expect(result.port).toBe(9090);
     expect(result.model).toBe("anthropic/claude-opus-4-6");
-    expect(result.anthropicBaseUrl).toBe("https://api.example.com");
     expect(result.autostart).toBe(false);
-    expect(result.withoutProxy).toBe(false);
     expect(result.idleTimeout).toBe(120);
     expect(result.shimIdleTimeout).toBe(45);
     expect(result.hankPath).toBeUndefined();
@@ -525,9 +470,7 @@ describe("parseCliArgs", () => {
 
     expect("port" in result).toBe(true);
     expect("model" in result).toBe(false);
-    expect("anthropicBaseUrl" in result).toBe(false);
     expect("autostart" in result).toBe(false);
-    expect("withoutProxy" in result).toBe(false);
     expect("idleTimeout" in result).toBe(false);
     expect(result.hankPath).toBeUndefined();
     expect(result.dataPath).toBeUndefined();
@@ -544,16 +487,13 @@ describe("parseCliArgs", () => {
     expect(result.dataPath).toBeUndefined();
   });
 
-  test("hankweave --port 8080 --model anthropic/claude-opus-4-6 --anthropic-base-url https://api.example.com --no-autostart --proxy --idle-timeout 120 (type validation)", () => {
+  test("hankweave --port 8080 --model anthropic/claude-opus-4-6 --no-autostart --idle-timeout 120 (type validation)", () => {
     const args = [
       "--port",
       "8080",
       "--model",
       "anthropic/claude-opus-4-6",
-      "--anthropic-base-url",
-      "https://api.example.com",
       "--no-autostart",
-      "--proxy",
       "--idle-timeout",
       "120",
     ];
@@ -565,14 +505,8 @@ describe("parseCliArgs", () => {
     if (result.model !== undefined) {
       expect(typeof result.model).toBe("string");
     }
-    if (result.anthropicBaseUrl !== undefined) {
-      expect(typeof result.anthropicBaseUrl).toBe("string");
-    }
     if (result.autostart !== undefined) {
       expect(typeof result.autostart).toBe("boolean");
-    }
-    if (result.withoutProxy !== undefined) {
-      expect(typeof result.withoutProxy).toBe("boolean");
     }
     if (result.idleTimeout !== undefined) {
       expect(typeof result.idleTimeout).toBe("number");
@@ -671,12 +605,12 @@ describe("parseCliArgs", () => {
     expect(result.dataPath).toBe("./data");
   });
 
-  test("hankweave hank.json --anthropic-base-url https://api.example.com ./data", () => {
-    const args = ["hank.json", "--anthropic-base-url", "https://api.example.com", "./data"];
+  test("hankweave hank.json --idle-timeout 30 ./data (value flag between positionals)", () => {
+    const args = ["hank.json", "--idle-timeout", "30", "./data"];
     const result = parseCliArgs(args);
     expect(result.hankPath).toBe("hank.json");
     expect(result.dataPath).toBe("./data");
-    expect(result.anthropicBaseUrl).toBe("https://api.example.com");
+    expect(result.idleTimeout).toBe(30);
   });
 
   test("hankweave --execution /path/to/exec hank.json ./data", () => {
@@ -702,12 +636,11 @@ describe("parseCliArgs", () => {
     expect(result.port).toBe(9090);
   });
 
-  test("hankweave --headless --proxy --no-autostart hank.json data-dir", () => {
-    const args = ["--headless", "--proxy", "--no-autostart", "hank.json", "data-dir"];
+  test("hankweave --headless --no-autostart hank.json data-dir", () => {
+    const args = ["--headless", "--no-autostart", "hank.json", "data-dir"];
     const result = parseCliArgs(args);
     expect(result.hankPath).toBe("hank.json");
     expect(result.dataPath).toBe("data-dir");
-    expect(result.withoutProxy).toBe(false);
     expect(result.autostart).toBe(false);
   });
 
@@ -725,7 +658,7 @@ describe("parseCliArgs", () => {
     expect(result.dataPath).toBe("second");
   });
 
-  test("hankweave my-hank.json ./data --port 9090 --model anthropic/claude-opus-4-6 --no-autostart --proxy", () => {
+  test("hankweave my-hank.json ./data --port 9090 --model anthropic/claude-opus-4-6 --no-autostart", () => {
     const args = [
       "my-hank.json",
       "./data",
@@ -734,7 +667,6 @@ describe("parseCliArgs", () => {
       "--model",
       "anthropic/claude-opus-4-6",
       "--no-autostart",
-      "--proxy",
     ];
     const result = parseCliArgs(args);
     expect(result.hankPath).toBe("my-hank.json");
@@ -742,7 +674,6 @@ describe("parseCliArgs", () => {
     expect(result.port).toBe(9090);
     expect(result.model).toBe("anthropic/claude-opus-4-6");
     expect(result.autostart).toBe(false);
-    expect(result.withoutProxy).toBe(false);
   });
 
   // Tests for additional value flags
@@ -903,6 +834,34 @@ describe("parseCliArgs", () => {
     expect(result.ignoreDataMismatch).toBe(true);
   });
 
+  test("the removed proxy flags are accepted, recorded as ignored, and change no setting", () => {
+    const result = parseCliArgs([
+      "./data",
+      "--proxy",
+      "--without-proxy",
+      "--anthropic-base-url",
+      "http://localhost:9999",
+    ]);
+    expect(result.dataPath).toBe("./data");
+    expect(result.removedProxyFlags).toEqual([
+      "--proxy",
+      "--without-proxy",
+      "--anthropic-base-url",
+    ]);
+    expect(result).not.toHaveProperty("anthropicBaseUrl");
+    expect(result).not.toHaveProperty("withoutProxy");
+  });
+
+  test("--anthropic-base-url=<url> is recorded as ignored too", () => {
+    expect(parseCliArgs(["--anthropic-base-url=http://x"]).removedProxyFlags).toEqual([
+      "--anthropic-base-url",
+    ]);
+  });
+
+  test("without the proxy flags nothing is recorded", () => {
+    expect(parseCliArgs(["./data"]).removedProxyFlags).toBeUndefined();
+  });
+
   // Complex combination test
   test("hankweave ./data --headless --validate --port 8080 -y", () => {
     const args = ["./data", "--headless", "--validate", "--port", "8080", "-y"];
@@ -1008,9 +967,9 @@ describe("parseCliArgs", () => {
       expect(() => parseCliArgs(args)).toThrow("Flag '--data' requires a value.");
     });
 
-    test("throws when --anthropic-base-url has no value", () => {
-      const args = ["--anthropic-base-url"];
-      expect(() => parseCliArgs(args)).toThrow("Flag '--anthropic-base-url' requires a value.");
+    test("throws when --execution has no value", () => {
+      const args = ["--execution"];
+      expect(() => parseCliArgs(args)).toThrow("Flag '--execution' requires a value.");
     });
 
     test("throws when too many positional arguments (3)", () => {
@@ -1333,6 +1292,12 @@ describe("help/parser parity", () => {
     const row = rows.find((r) => r.flags.includes("--ignore-data-mismatch"));
     expect(row).toBeDefined();
     expect(row?.line).toContain("Deprecated");
+  });
+
+  test("the removed proxy flags' rows are marked deprecated", () => {
+    for (const flag of ["--proxy", "--without-proxy", "--anthropic-base-url"]) {
+      expect(rows.find((r) => r.flags.includes(flag))?.line).toContain("Deprecated");
+    }
   });
 });
 

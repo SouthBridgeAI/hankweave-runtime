@@ -1,0 +1,25 @@
+Hankweave
+Copyright 2026 Southbridge AI
+
+This product includes software developed at Southbridge AI
+(https://southbridge.ai).
+
+Hankweave is licensed under the Apache License, Version 2.0. The full text is
+in the LICENSE file.
+
+================================================================================
+THIRD-PARTY SOFTWARE NOTICES
+================================================================================
+
+Hankweave's builds carry open-source software from other projects, each under
+its own licence. Every build lists the packages it actually contains, with
+their licence and notice texts, in a THIRD_PARTY_LICENSES file generated when
+it is built:
+
+- the npm package: dist/THIRD_PARTY_LICENSES
+- the standalone binaries: THIRD_PARTY_LICENSES, attached to each GitHub
+  release beside them (it also covers the Bun runtime the binaries are built
+  on)
+
+Dependencies the npm package does not bundle are installed by your package
+manager, each with its own licence file.

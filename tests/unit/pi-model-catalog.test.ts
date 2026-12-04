@@ -2,15 +2,15 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { piProviders } from "../../server/harness/pi/routing.js";
-import type { ModelInfo } from "../../server/llm/index.js";
 import {
   createPiModelRuntime,
   freezePiModelsStore,
   injectPiModel,
   refreshPiProvider,
-} from "../../server/pi-model-catalog.js";
-import { lookupPiModel } from "../../server/pi-sdk-manager.js";
+} from "../../server/harness/pi/model-catalog.js";
+import { piProviders } from "../../server/harness/pi/routing.js";
+import { lookupPiModel } from "../../server/harness/pi/sdk-manager.js";
+import type { ModelInfo } from "../../server/llm/index.js";
 import { Logger } from "../../server/utils.js";
 import { captureEnv, restoreEnv } from "../utils/env-test-helpers.js";
 

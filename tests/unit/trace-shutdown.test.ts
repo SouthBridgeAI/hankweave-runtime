@@ -44,7 +44,6 @@ function runtime() {
     finalizeRunForShutdown: () => null,
     stateManager: { waitForPendingTransitions: async () => {}, getCurrentRun: () => null },
     eventJournalAppendQueue: Promise.resolve(),
-    flushShutdownTelemetry: async () => {},
     closeConnectionsForShutdown() {},
     closeJournalForShutdown: async () => true,
     finalizeJournalForShutdown: async () => {},

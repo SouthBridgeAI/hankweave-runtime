@@ -14,8 +14,8 @@ beforeEach(() => {
 });
 afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
 
-test("attach reads ports from execution metadata", async () => {
-  fs.writeFileSync(layout.metaPath, JSON.stringify({ runtime: { port: 9999, proxyPort: 9998 } }));
+test("attach reads the port from execution metadata", async () => {
+  fs.writeFileSync(layout.metaPath, JSON.stringify({ runtime: { port: 9999 } }));
   expect(await resolveAttachPort({ executionPath: dir })).toBe(9999);
 });
 

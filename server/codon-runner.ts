@@ -1,22 +1,22 @@
+import fs from "node:fs";
+import { z } from "zod";
 import type { Budget } from "./budget.js";
-import { ClaudeAgentSDKManager } from "./claude-agent-sdk-manager.js";
-import { ClaudeLogParser } from "./claude-log-parser.js";
 import {
   CodonFileTracker,
   type RecentFileAccess,
   type WatchedFileUpdate,
 } from "./codon-file-tracker.js";
-import { TIMEOUTS } from "./config.js";
 import { CostTracker } from "./cost-tracker.js";
-import { classifyApiErrorText } from "./error-classification.js";
-import type { ModelInfo, Models } from "./llm/index.js";
-import { PiSdkManager } from "./pi-sdk-manager.js";
+import { ExecutionLayout } from "./execution-layout.js";
 import {
-  AMAZON_BEDROCK_PROVIDER_ID,
-  CLAUDE_AGENT_SDK_HARNESS,
+  type AttemptOutcome,
+  createProcessManager as createHarnessProcessManager,
+  type ProcessManager,
+  type ReplayConfig,
+  type SpawnOptions,
   selectHarness,
-} from "./provider-ids.js";
-import { ReplayProcessManager } from "./replay-process-manager.js";
+} from "./harness/index.js";
+import type { ModelInfo, Models } from "./llm/index.js";
 import type { FileNode } from "./schemas/event-schemas.js";
 import type { StateManager } from "./state-manager.js";
 import { TypedEventEmitter } from "./typed-event-emitter.js";
@@ -27,11 +27,9 @@ import type {
   ResultMessage,
   SystemMessage,
   UserMessage,
-} from "./types/claude-session-schema.js";
-import { APITimeoutError } from "./types/error-types.js";
-import type { ClaudeLogMessage, Codon, TokenUsage } from "./types/types.js";
-import { isSyntheticTimeout } from "./types/types.js";
-import type { Logger } from "./utils.js";
+} from "./types/codon-log-schema.js";
+import type { Codon, CodonLogMessage, TokenUsage } from "./types/types.js";
+import { type Logger, toError } from "./utils.js";
 import type { WorkspaceFiles } from "./workspace/files.js";
 
 /**
@@ -54,13 +52,12 @@ export interface CodonRunnerEvents extends Record<string, unknown[]> {
   exit: [code: number, contextExceeded: boolean, extensionCount: number];
   error: [error: Error];
 
-  // Live-display only: emitted when the runner classifies a failure from an
-  // error result or a timeout. The runtime forwards it as a non-fatal error
-  // event and stores nothing — the authoritative record is getOutcome(). SDK
-  // crashes do NOT emit this; their failure surfaces via codon.completed.
-  codonFailure: [data: { reason: FailureReason; error?: Error }];
+  // Live-display only: emitted when an attempt exits with a harness-classified
+  // failure. The runtime forwards it as a non-fatal error event and stores
+  // nothing — the authoritative record is getOutcome().
+  codonFailure: [data: { reason: FailureReason }];
 
-  // Log parser events (forwarded with specific types)
+  // Harness messages (forwarded with specific types)
   systemMessage: [msg: SystemMessage];
   assistantMessage: [msg: AssistantMessage];
   userMessage: [msg: UserMessage];
@@ -90,10 +87,6 @@ export interface CodonRunnerEvents extends Record<string, unknown[]> {
       modelId?: string;
     },
   ];
-
-  // Process output
-  stdout: [data: string];
-  stderr: [data: string];
 }
 
 /**
@@ -121,19 +114,12 @@ interface BaseCodonRunnerConfig {
   logger: Logger;
   /** Model records, for pricing usage the codon's own record does not cover. */
   models: Pick<Models, "get">;
-  logParsingInterval?: number;
-  anthropicBaseUrl?: string;
   logPath: string;
   globalSystemPrompt?: string | null;
   shimIdleTimeout?: number;
   budget: Budget;
-  /** If provided, use ReplayProcessManager instead of real process managers */
-  replayConfig?: {
-    /** Absolute path to the source JSONL log file to replay */
-    sourceLogPath: string;
-    /** Delay in ms between writing lines (default: 5) */
-    replaySpeed?: number;
-  };
+  /** If provided, the recorded log is replayed instead of a live session. */
+  replayConfig?: ReplayConfig;
 }
 
 /**
@@ -170,13 +156,14 @@ export type CodonRunnerConfig = CodonRunnerConfigWithoutExtension | CodonRunnerC
  * CodonRunner encapsulates all logic needed to execute a single codon.
  *
  * Responsibilities:
- * - Create and manage ClaudeLogParser for this codon
- * - Create and manage the process manager (Claude SDK / Pi SDK / replay) for this codon
- * - Forward events from parser and process manager
+ * - Prepare hank prompts and retain frontmatter metadata for runtime events
+ * - Obtain the process manager (Pi SDK / replay) for this codon from the harness
+ * - Interpret the codon log records the manager delivers (session, cost,
+ *   result, failure evidence) and forward them as typed runner events
  * - Provide clean lifecycle: construct → run → cleanup
  *
- * The runner owns both the LogParser and ProcessManager instances,
- * ensuring they are created together, used together, and cleaned up together.
+ * The manager records the codon log and delivers `message` events; the runner
+ * consumes those events without reading the file.
  */
 /**
  * Failure reasons that prevent extension.
@@ -191,7 +178,7 @@ type FailureReason = import("./types/types.js").FailureReason;
  * are final by the time the runner emits `exit`.
  */
 export interface CodonOutcome {
-  /** A terminal result message was parsed for the current attempt */
+  /** A terminal result message was delivered for the current attempt */
   resultReceived: boolean;
   /** The result was a genuine success (subtype:"success" with is_error:false) */
   success: boolean;
@@ -202,11 +189,13 @@ export interface CodonOutcome {
    * no failureReason — yet must still count as an error result.
    */
   errorResultReceived: boolean;
-  /** Classified failure, if any (error result text, timeout, or crash) */
+  /** The harness's verdict on the attempt's error result */
   failureReason?: FailureReason;
-  /** The Error behind failureReason (e.g. APITimeoutError) — for telemetry stacks */
-  failureError?: Error;
-  /** Whether the agent session was ever established this attempt */
+  /**
+   * Whether a system record (init or compact_boundary) was delivered during
+   * this run, including its extensions. Used to decide whether an otherwise
+   * unexplained exit is worth retrying.
+   */
   sessionEstablished: boolean;
 }
 
@@ -267,68 +256,15 @@ export function shouldExtendCodon(params: {
   return true;
 }
 
-/**
- * Derive the attempt's failure classification from raw evidence — the single
- * classification site for everything CodonRunner observes. Handlers record
- * evidence only, never a verdict, so the outcome is a pure function of what
- * happened and cannot depend on which handler wrote first (empty result text
- * — the SDK placeholder — simply contributes no evidence).
- *
- * Priority (first match wins):
- * 1. Non-empty error-result text — the real upstream error, which beats the
- *    (often less specific) thrown crash text. The typed APITimeoutError rides
- *    along when present; otherwise the crash Error is attached for telemetry.
- * 2. A runner-initiated assistant-message timeout (the session hung and was
- *    torn down; no result will ever arrive).
- * 3. The thrown SDK crash error, gated on session establishment: unrecognized
- *    crash text before the first message is a local setup failure.
- * 4. No evidence → undefined (the runtime synthesizes a backstop).
- */
-export function deriveAttemptFailure(evidence: {
-  /** Raw text of the last error-shaped result ("" for none or the SDK placeholder) */
-  errorResultText: string;
-  /** Typed APITimeoutError built from the CLI's exact timeout result text */
-  resultTimeoutError?: Error;
-  /** Typed APITimeoutError from a runner-initiated assistant-timeout teardown */
-  assistantTimeoutError?: Error;
-  /** The error the SDK process manager raised (crash / post-result throw) */
-  crashError?: Error;
-  sessionEstablished: boolean;
-}): { reason: FailureReason; error?: Error } | undefined {
-  if (evidence.errorResultText) {
-    return {
-      reason: classifyApiErrorText(evidence.errorResultText),
-      error: evidence.resultTimeoutError ?? evidence.crashError,
-    };
-  }
-  if (evidence.assistantTimeoutError) {
-    return {
-      reason: {
-        type: "timeout",
-        retriable: true,
-        message: "API Error: Request timed out.",
-      },
-      error: evidence.assistantTimeoutError,
-    };
-  }
-  if (evidence.crashError) {
-    return {
-      reason: classifyApiErrorText(evidence.crashError.message, {
-        sessionEstablished: evidence.sessionEstablished,
-      }),
-      error: evidence.crashError,
-    };
-  }
-  return undefined;
-}
-
 export class CodonRunner extends TypedEventEmitter<CodonRunnerEvents> {
   private readonly config: CodonRunnerConfig;
-  private readonly logParser: ClaudeLogParser;
   private readonly fileTracker: CodonFileTracker;
   // CostTracker: "how much did this cost?" — computes cost from raw API usage via LLM registry
   private readonly costTracker: CostTracker;
-  private processManager: ClaudeAgentSDKManager | PiSdkManager | ReplayProcessManager;
+  private processManager: ProcessManager;
+  /** Data link inside the agent workspace, used by <%DATA_DIR%>. */
+  private readonly promptDataPath: string;
+  private promptFrontmatter: PromptFrontmatter | undefined;
   private readonly logPath: string;
   private readonly budgetExceededListener: (data: {
     codonId: string;
@@ -348,19 +284,16 @@ export class CodonRunner extends TypedEventEmitter<CodonRunnerEvents> {
   // because an empty error result (the SDK placeholder, result:"") carries no
   // classifiable text, yet must still block extension.
   private errorResultReceived = false;
-  // Failure EVIDENCE, never a verdict: classification happens exclusively in
-  // deriveAttemptFailure at read time. Do not add a stored FailureReason field
-  // back — write-ordering shadow bugs are exactly what this shape eliminates.
-  private errorResultText = "";
-  private resultTimeoutError: Error | undefined = undefined;
-  private assistantTimeoutError: Error | undefined = undefined;
-  private crashError: Error | undefined = undefined;
+  // The harness's verdict for the current attempt, taken from its exit event.
+  // The runner never classifies text: failureReason is read from here. Reset
+  // per attempt (including extensions) so an attempt cannot inherit the
+  // previous one's outcome.
+  private lastOutcome: AttemptOutcome | undefined = undefined;
+  // Set by the first delivered system record (init or compact_boundary). The
+  // harness delivers a record only after writing it, so this is session
+  // history as recorded. Sticky across extensions; reset by run().
+  private sessionEstablished = false;
   private currentSessionId: SessionId | null = null;
-  // Whether this codon attempt observed its first system/init message (the
-  // session was established). Gates retriability of unrecognized crashes: a
-  // process that died before establishing a session is a local setup failure,
-  // not a transient API error. Monotonic within an attempt; reset on a fresh run.
-  private systemMessageReceived = false;
 
   constructor(config: CodonRunnerConfig) {
     super();
@@ -438,13 +371,12 @@ export class CodonRunner extends TypedEventEmitter<CodonRunnerEvents> {
     this.budgetExceededListener = (data) => {
       if (data.codonId === (config.codonId as string)) {
         config.logger.log(`Budget exceeded for ${config.codonId}: ${data.info.message}`, "error");
-        this.kill("SIGTERM");
+        this.kill();
       }
     };
     config.budget.on("exceeded", this.budgetExceededListener);
 
-    // Create log parser with event forwarding
-    this.logParser = this.createLogParser();
+    this.promptDataPath = new ExecutionLayout(config.executionPath).dataPathInExecutionDir;
 
     // Create process manager with event forwarding
     this.processManager = this.createProcessManager();
@@ -453,320 +385,123 @@ export class CodonRunner extends TypedEventEmitter<CodonRunnerEvents> {
   }
 
   /**
-   * Whether some harness runs this model (spec 72: the same predicates model
+   * Whether some harness runs this model (spec 72: the same predicate model
    * validation routes by). False only for a plan persisted by an earlier
-   * version whose provider no harness runs.
+   * version whose provider Pi does not run.
    */
   static canRun(model: ModelInfo): boolean {
     return selectHarness(model) !== undefined;
   }
 
   /**
-   * Create ClaudeLogParser for this codon with event forwarding
+   * Codon-log records arrive from the process manager as `message` events;
+   * these handlers interpret them (session, cost, result, failure evidence)
+   * and forward them as typed runner events.
    */
-  private createLogParser(): ClaudeLogParser {
-    return new ClaudeLogParser({
-      logPath: this.logPath,
+  private handleMessage(msg: CodonLogMessage): void {
+    switch (msg.type) {
+      case "system":
+        this.handleSystemMessage(msg);
+        break;
+      case "assistant":
+        this.handleAssistantMessage(msg);
+        break;
+      case "user":
+        this.handleUserMessage(msg);
+        break;
+      case "result":
+        this.handleResultMessage(msg);
+        break;
+    }
+  }
+
+  private handleSystemMessage(msg: SystemMessage): void {
+    // Any system record establishes the session: init, or a compact_boundary
+    // on a resumed session that never re-emits init.
+    this.sessionEstablished = true;
+    // Track session ID from init messages
+    if (msg.subtype === "init" && msg.session_id) {
+      this.currentSessionId = msg.session_id as SessionId;
+    }
+    this.emit("systemMessage", msg);
+  }
+
+  private handleAssistantMessage(msg: AssistantMessage): void {
+    if (msg.message.usage) {
+      this.costTracker.handleAssistantUsage(msg.message.usage);
+    }
+    // File tools are NOT pre-scanned here: the runtime calls
+    // observeToolUse() per content item while handling this message, so
+    // file.updated stays adjacent to its own tool's assistant.action
+    // instead of all file events front-running the message's thinking/text.
+    this.emit("assistantMessage", msg);
+  }
+
+  private handleUserMessage(msg: UserMessage): void {
+    this.emit("userMessage", msg);
+  }
+
+  private handleResultMessage(msg: ResultMessage): void {
+    // Track genuine success: it feeds getOutcome().success, which the
+    // runtime uses to mark the codon completed. Some API failures arrive
+    // as subtype="success" with is_error=true (disguised errors) — those
+    // are NOT successes.
+    if (msg.subtype === "success" && !msg.is_error) {
+      this.successResultReceived = true;
+    }
+    if (msg.subtype === "success") {
+      // Process cost tracking for success results (tokens are spent even on is_error=true)
+      this.costTracker.handleResultUsage(msg);
+    }
+
+    // Track that we received a result message (needed for extension decision)
+    this.resultMessageReceived = true;
+
+    // Explicit error results and disguised errors (success + is_error) block
+    // extension even without text (the SDK placeholder, result:""). The
+    // failure itself is classified by the harness and arrives on exit.
+    if (msg.subtype === "error" || (msg.subtype === "success" && msg.is_error)) {
+      this.errorResultReceived = true;
+    }
+
+    this.emit("resultMessage", msg);
+  }
+
+  /**
+   * Obtain the process manager from harness dispatch and wire its events.
+   * The runner never names a concrete manager class; selection (live pi SDK
+   * or replay) lives in server/harness/dispatch.ts.
+   */
+  private createProcessManager(): ProcessManager {
+    const processManager = createHarnessProcessManager({
+      codon: this.config.codon,
       codonId: this.config.codonId,
-      parsingInterval: this.config.logParsingInterval ?? 100,
+      executionPath: this.config.executionPath,
+      agentRootPath: this.config.agentRootPath,
       logger: this.config.logger,
-
-      // Forward log parser events to our listeners, and track state for extensions
-      onSystemMessage: (msg) => {
-        // A system message means the agent process got far enough to start a
-        // session — used to gate crash retriability (see getSystemMessageReceived).
-        this.systemMessageReceived = true;
-        // Track session ID from init messages
-        if (msg.subtype === "init" && msg.session_id) {
-          this.currentSessionId = msg.session_id as SessionId;
-        }
-        this.emit("systemMessage", msg);
-      },
-      onAssistantMessage: (msg) => {
-        if (msg.message.usage) {
-          this.costTracker.handleAssistantUsage(msg.message.usage);
-        }
-        // Timeout messages are classified and torn down, not forwarded (no
-        // assistant.action event is emitted for timeout text).
-        if (this.detectAssistantTimeout(msg)) {
-          return;
-        }
-
-        // File tools are NOT pre-scanned here: the runtime calls
-        // observeToolUse() per content item while handling this message, so
-        // file.updated stays adjacent to its own tool's assistant.action
-        // instead of all file events front-running the message's thinking/text.
-        this.emit("assistantMessage", msg);
-      },
-      onUserMessage: (msg) => this.emit("userMessage", msg),
-      onResultMessage: (msg) => {
-        // Track successful completion for post-success SDK error handling.
-        // The SDK reports some API failures as subtype="success" with
-        // is_error=true (disguised errors) — those are NOT successes, and
-        // treating them as such would route the SDK's subsequent thrown error
-        // through the post-success suppression path, masking the real failure.
-        if (msg.subtype === "success" && !msg.is_error) {
-          this.successResultReceived = true;
-        }
-        if (msg.subtype === "success") {
-          // Process cost tracking for success results (tokens are spent even on is_error=true)
-          this.costTracker.handleResultUsage(msg);
-        }
-
-        // Track that we received a result message (needed for extension decision)
-        this.resultMessageReceived = true;
-
-        // Record failure EVIDENCE (no verdict — see deriveAttemptFailure) for
-        // explicit error results and disguised errors (success + is_error).
-        // The SDK strips `result` from `subtype:"error"` messages
-        // (ClaudeAgentSDKManager.convertSDKMessageToJSONL fills `result:""`);
-        // that placeholder records an empty string, which derivation ignores so
-        // the SDK's subsequently THROWN error classifies authoritatively.
-        if (msg.subtype === "error" || (msg.subtype === "success" && msg.is_error)) {
-          // Recorded even without text, so the empty placeholder still blocks
-          // extension.
-          this.errorResultReceived = true;
-          // Some passthrough shapes carry the real text in an `error` field
-          // alongside an empty `result`; without the fallback a permanent
-          // billing/auth error there would fall to the retriable backstop.
-          const passthroughError = (msg as { error?: unknown }).error;
-          const resultText =
-            String(msg.result || "") ||
-            (typeof passthroughError === "string" ? passthroughError : "");
-          this.errorResultText = resultText;
-          if (resultText) {
-            // Classified locally ONLY for the live codonFailure display event;
-            // the authoritative classification happens in deriveAttemptFailure.
-            const reason = classifyApiErrorText(resultText);
-            // Only the Claude CLI's exact timeout text gets the typed
-            // APITimeoutError (whose message is Claude-specific). Other
-            // timeout-classified results (e.g. the Pi agent's idle timeout)
-            // keep their real provider text in reason.message and carry no
-            // Error here.
-            let failureError: Error | undefined;
-            if (reason.type === "timeout" && resultText === "API Error: Request timed out.") {
-              failureError = new APITimeoutError(this.config.codonId as string, {
-                message: resultText,
-                timestamp: new Date().toISOString(),
-                is_error: msg.is_error,
-                duration_ms: msg.duration_ms,
-                duration_api_ms: msg.duration_api_ms,
-              });
-              this.resultTimeoutError = failureError;
-            }
-            this.emit("codonFailure", { reason, error: failureError });
-          }
-        }
-
-        this.emit("resultMessage", msg);
-      },
-    });
-  }
-
-  /**
-   * Detect an API timeout surfaced through an ASSISTANT message. Two shapes:
-   * the CLI's synthetic message (model "<synthetic>", string content) and a
-   * plain text content item reading exactly "API Error: Request timed out."
-   *
-   * On detection: record the APITimeoutError, emit codonFailure for live
-   * display, and tear the process down — the session is hung mid-request and
-   * will never produce a result. Returns true when the message was a timeout
-   * (caller suppresses forwarding).
-   */
-  private detectAssistantTimeout(msg: AssistantMessage): boolean {
-    const synthetic = isSyntheticTimeout(msg as ClaudeLogMessage);
-    let textTimeout = false;
-    if (!synthetic) {
-      // Content may be a plain string (the schema allows both shapes); a
-      // string-content timeout must match too.
-      const content = msg.message.content;
-      const items = Array.isArray(content) ? content : [{ type: "text" as const, text: content }];
-      textTimeout = items.some(
-        (item) =>
-          "text" in item && item.type === "text" && item.text === "API Error: Request timed out.",
-      );
-    }
-    if (!synthetic && !textTimeout) return false;
-
-    this.config.logger.log(
-      `[CodonRunner] API timeout detected in ${synthetic ? "synthetic" : "assistant"} message for codon ${this.config.codonId}`,
-      "error",
-    );
-
-    const timeoutError = new APITimeoutError(this.config.codonId as string, {
-      message: "API Error: Request timed out.",
-      timestamp: new Date().toISOString(),
-      ...(synthetic ? { synthetic: true } : {}),
-    });
-    this.assistantTimeoutError = timeoutError;
-    // errorResultReceived stays false: no RESULT message arrived — the timeout
-    // evidence derives a failureReason, which alone blocks extension in
-    // shouldExtendCodon.
-    this.emit("codonFailure", {
-      reason: { type: "timeout", retriable: true, message: "API Error: Request timed out." },
-      error: timeoutError,
+      logPath: this.logPath,
+      shimIdleTimeout: this.config.shimIdleTimeout,
+      replayConfig: this.config.replayConfig,
     });
 
-    this.kill().catch((err) => {
-      this.config.logger.log(
-        `[CodonRunner] Failed to kill timed-out process for codon ${this.config.codonId}: ${err}`,
-        "error",
-      );
-    });
-    return true;
-  }
-
-  /**
-   * Create an SDK or replay manager based on model type with event forwarding.
-   */
-  private createProcessManager(): ClaudeAgentSDKManager | PiSdkManager | ReplayProcessManager {
-    let processManager: ClaudeAgentSDKManager | PiSdkManager | ReplayProcessManager;
-
-    // Replay mode: use ReplayProcessManager instead of real process managers
-    if (this.config.replayConfig) {
-      this.config.logger.log(
-        `Using ReplayProcessManager for codon ${this.config.codonId} (source: ${this.config.replayConfig.sourceLogPath})`,
-        "info",
-      );
-
-      processManager = new ReplayProcessManager(
-        this.config.executionPath,
-        this.config.logger,
-        this.logParser,
-        this.config.replayConfig.sourceLogPath,
-        this.config.replayConfig.replaySpeed,
-      );
-    } else {
-      const modelInfo = this.config.codon.model;
-      const harness = selectHarness(modelInfo);
-      if (!harness) {
-        throw new Error(
-          `No harness runs '${modelInfo.providerId}/${modelInfo.modelId}' (a model recorded by an earlier ` +
-            "hankweave). Start a new run with the model written as '<provider>/<model>' for a provider " +
-            "the Claude Agent SDK or Pi runs.",
-        );
-      }
-
-      if (harness === CLAUDE_AGENT_SDK_HARNESS) {
-        // Use Claude Agent SDK for Anthropic models (Bedrock-hosted included)
-        this.config.logger.log(
-          `Using Claude Agent SDK for Anthropic model: ${modelInfo.name} (${modelInfo.providerId}/${modelInfo.modelId})`,
-          "info",
-        );
-
-        processManager = new ClaudeAgentSDKManager(
-          this.config.executionPath,
-          this.config.agentRootPath,
-          this.config.logger,
-          this.logParser,
-          this.config.anthropicBaseUrl,
-          this.config.globalSystemPrompt ?? null,
-          this.config.shimIdleTimeout,
-          modelInfo.providerId.toLowerCase() === AMAZON_BEDROCK_PROVIDER_ID,
-        );
-      } else {
-        // Everything non-Anthropic (and explicit pi overrides) runs on the
-        // IN-PROCESS Pi SDK — like the Claude SDK, not as a child shim. The
-        // pi routing string is derived inside PiSdkManager from the real
-        // (providerId, modelId) at launch.
-        this.config.logger.log(
-          `Using in-process Pi SDK for model: ${modelInfo.name} (${modelInfo.providerId}/${modelInfo.modelId})`,
-          "info",
-        );
-
-        processManager = new PiSdkManager(
-          this.config.executionPath,
-          this.config.agentRootPath,
-          this.config.logger,
-          this.logParser,
-          this.config.globalSystemPrompt ?? null,
-          this.config.shimIdleTimeout,
-        );
-      }
-    }
+    // Every validated record reaches us through the manager's message stream.
+    processManager.on("message", (msg) => this.handleMessage(msg));
 
     // Forward process manager events to our listeners
     // The exit handler implements the internal extension loop
-    processManager.on("exit", (code: number, isContextExceeded: boolean) => {
-      this.handleProcessExit(code, isContextExceeded);
+    processManager.on("exit", (outcome) => {
+      void this.handleProcessExit(outcome).catch((error: unknown) => {
+        this.emit("error", toError(error));
+      });
     });
 
-    // The in-process SDK managers (Claude Agent SDK, Pi SDK) surface *API/SDK*
-    // crashes through their `error` event (a rejected query/run promise).
-    // ReplayProcessManager emits `error` solely for LOCAL failures — those
-    // carry no API status and must stay fatal, never get classified as a
-    // retriable API crash.
-    const isInProcessSdkManager =
-      processManager instanceof ClaudeAgentSDKManager || processManager instanceof PiSdkManager;
-
+    // The harness reports every provider failure through exit; `error` means
+    // the harness itself failed (a log write, a missing replay source). That
+    // carries no API status and cannot be classified or retried, so it stays
+    // fatal — including when a budget cancellation is in flight: a failed log
+    // write must not turn into a normal completion.
     processManager.on("error", (error: Error) => {
-      // Handle budget exceeded: process was killed by us due to budget limit.
-      // Convert to normal exit so handleCodonComplete can process the budget exceeded state.
-      if (this.config.budget.isExceeded(this.config.codonId)) {
-        this.config.logger.log(
-          `[CodonRunner] Budget exceeded abort suppressed: ${error.message}`,
-          "info",
-        );
-        void this.emitFinalExit(0, false);
-        return;
-      }
-
-      // Handle known SDK bug: error emitted after successful completion
-      // The SDK sometimes emits "only prompt commands are supported in streaming mode"
-      // after already reporting success. In this case, treat as successful completion.
-      // See: intermediates/31-fixing-claude-sdk-bug/bug_investigation.md
-      if (this.successResultReceived) {
-        this.config.logger.log(
-          `[CodonRunner] [POST-SUCCESS-ERROR] Post-success SDK error suppressed: ${error.message}`,
-          "error",
-        );
-        this.config.logger.log(
-          `[CodonRunner] Treating as successful exit (SDK cleanup error after conversation completed)`,
-          "info",
-        );
-        // Transform error into normal exit - conversation completed successfully
-        void this.emitFinalExit(0, false);
-      } else if (!isInProcessSdkManager) {
-        // Non-SDK manager (replay): this `error` event is a LOCAL failure
-        // (missing source log, bad cwd), not an API crash.
-        // classifyApiErrorText would default its unfamiliar text to retriable
-        // and wrongly route it into the exit/retry path — or, under
-        // onFailure:abort, leak an exit(1) that leaves the runtime active
-        // instead of failing the run. Keep it fatal.
-        this.emit("error", error);
-      } else {
-        // An SDK/API crash without a clean success (mid-conversation crash
-        // with no result, or an error result followed by a throw). Record the
-        // thrown error as evidence and route through the EXIT path — never a
-        // runner "error", which the runtime escalates to FATAL shutdown,
-        // bypassing handleCodonComplete and the failure policy entirely.
-        // Exiting with the classified reason lets the policy decide:
-        // retriable+retry → retry, permanent → shutdown for abort/retry,
-        // continue for ignore.
-        this.crashError = error;
-        const derived = this.deriveFailure();
-        this.config.logger.log(
-          `[CodonRunner] SDK crash classified ${
-            derived?.reason.retriable ? "retriable" : "permanent"
-          } — routing to exit path for failure policy: ${error.message}`,
-          "error",
-        );
-        // Context-exceeded detection must ride along: the Claude SDK surfaces
-        // input overflow as an error result and THEN throws, so this is the
-        // only exit path that error takes — the manager's own emitExit() never
-        // runs. Passing `false` here would fail a `terminateOn:
-        // contextExceeded` loop instead of terminating it. Pinned by
-        // tests/integration/claude-sdk-context-exceeded-mock.test.ts.
-        void this.emitFinalExit(1, processManager.detectContextExceeded());
-      }
-    });
-
-    processManager.on("stdout", (data: string) => {
-      this.emit("stdout", data);
-    });
-
-    processManager.on("stderr", (data: string) => {
-      this.emit("stderr", data);
+      this.emit("error", error);
     });
 
     return processManager;
@@ -779,7 +514,17 @@ export class CodonRunner extends TypedEventEmitter<CodonRunnerEvents> {
    * - If yes: calls onExtension callback, resets state, and re-runs
    * - If no: emits final "exit" event with extensionCount
    */
-  private async handleProcessExit(code: number, isContextExceeded: boolean): Promise<void> {
+  private async handleProcessExit(outcome: AttemptOutcome): Promise<void> {
+    const { exitCode: code, contextExceeded: isContextExceeded } = outcome;
+    this.lastOutcome = outcome;
+    if (outcome.failure) {
+      this.config.logger.log(
+        `[CodonRunner] Attempt failed (${outcome.failure.retriable ? "retriable" : "permanent"}): ${outcome.failure.message}`,
+        "error",
+      );
+      this.emit("codonFailure", { reason: outcome.failure });
+    }
+
     // Check if we should extend - only possible when extensionConfig is provided
     // The discriminated union guarantees shouldInterrupt exists when extensionConfig does
     const isInterrupted = this.config.shouldInterrupt?.() ?? false;
@@ -792,7 +537,7 @@ export class CodonRunner extends TypedEventEmitter<CodonRunnerEvents> {
       extensionConfig: this.config.extensionConfig,
       extensionCount: this.extensionCount,
       isInterrupted,
-      failureReason: this.deriveFailure()?.reason,
+      failureReason: outcome.failure,
       isBudgetExceeded,
       errorResultReceived: this.errorResultReceived,
     });
@@ -801,9 +546,9 @@ export class CodonRunner extends TypedEventEmitter<CodonRunnerEvents> {
     // (shouldExtendCodon returns false when extensionConfig is undefined)
     // Also check currentSessionId - we need it to resume the session
     if (shouldExtend && this.currentSessionId && this.config.extensionConfig) {
-      // Parser callbacks are synchronous, but rebuilding a watched file tree
+      // Message handlers are synchronous, but rebuilding a watched file tree
       // is asynchronous. Keep those events inside this attempt before the
-      // extension starts reusing the same tracker and parser.
+      // extension starts reusing the same tracker.
       await this.fileTracker.drain();
 
       // Now TypeScript knows this.config is CodonRunnerConfigWithExtension
@@ -859,52 +604,211 @@ export class CodonRunner extends TypedEventEmitter<CodonRunnerEvents> {
     // Reset per-extension state
     this.resultMessageReceived = false;
     this.errorResultReceived = false;
-    this.errorResultText = "";
-    this.resultTimeoutError = undefined;
-    this.assistantTimeoutError = undefined;
-    this.crashError = undefined;
+    this.lastOutcome = undefined;
     this.successResultReceived = false;
-
-    // Keep log parser running (don't stop/restart to avoid re-parsing entire log)
-    // The parser will continue tracking from its current position
 
     // Re-run with the extension prompt
     await this.runExtension(sessionId, extensionPrompt);
   }
 
   /**
-   * Spawn the underlying process manager using a unified adapter.
-   * All managers (SDK, Pi, Replay) share the same spawn signature.
+   * Spawn the underlying process manager through the ProcessManager contract.
    */
   private async spawnCodonProcess(
     sessionToResume: SessionId | null,
-    options: {
-      logPath?: string;
-      exhaustionPrompt?: string;
-    },
+    extensionPrompt?: string,
   ): Promise<void> {
+    const isExtension = extensionPrompt !== undefined;
+    let options: SpawnOptions;
+
+    if (this.config.replayConfig) {
+      // Preserve replay's independence from prompt files pending its own review.
+      this.promptFrontmatter = undefined;
+      options = { prompt: "", systemPrompt: null, isExtension };
+    } else {
+      let prompt: string;
+      if (isExtension) {
+        prompt = this.processPromptVariables(extensionPrompt);
+      } else {
+        this.promptFrontmatter = undefined;
+        const built = this.buildPromptContent();
+        prompt = built.content;
+        this.promptFrontmatter = built.frontmatter;
+      }
+
+      // Rebuild system prompts on extensions too, preserving file-edit visibility.
+      // Read failures are preparation errors, like user-prompt read failures:
+      // they reject run() initially, or reach the runner's error event on extension.
+      options = {
+        prompt,
+        systemPrompt: this.buildSystemPrompt(),
+        isExtension,
+      };
+    }
+
     await this.processManager.spawn(this.config.codon, sessionToResume, options);
+  }
+
+  /**
+   * Build system prompt from global prompt and/or codon-specific prompt.
+   * Global prompt is prepended, then codon-specific prompt follows.
+   *
+   * @returns Combined system prompt with template replacements applied, or null if no prompts configured
+   */
+  private buildSystemPrompt(): string | null {
+    const codon = this.config.codon;
+    const parts: string[] = [];
+
+    // Add global system prompt first (if configured)
+    if (this.config.globalSystemPrompt) {
+      parts.push(this.config.globalSystemPrompt);
+    }
+
+    // Add codon-specific system prompt
+    if (codon.appendSystemPromptFile) {
+      const files = Array.isArray(codon.appendSystemPromptFile)
+        ? codon.appendSystemPromptFile
+        : [codon.appendSystemPromptFile];
+
+      for (const file of files) {
+        parts.push(fs.readFileSync(file, "utf-8"));
+      }
+    } else if (codon.appendSystemPromptText) {
+      parts.push(codon.appendSystemPromptText);
+    }
+
+    if (parts.length === 0) {
+      return null;
+    }
+
+    // Join and apply template variable replacements
+    const content = parts.join("\n\n");
+    const processedContent = this.applyTemplateReplacements(content);
+
+    // Strip HTML comments
+    const cleanContent = this.stripHtmlComments(processedContent);
+
+    if (cleanContent.length !== processedContent.length) {
+      this.config.logger.log(
+        `Stripped HTML comments from system prompt (${processedContent.length} -> ${cleanContent.length} chars)`,
+        "debug",
+      );
+    }
+
+    return cleanContent;
+  }
+
+  /**
+   * Build prompt content from file or text.
+   * Parses and strips frontmatter from markdown files.
+   *
+   * @returns Prompt content with template replacements applied and optional frontmatter metadata
+   */
+  private buildPromptContent(): {
+    content: string;
+    frontmatter?: PromptFrontmatter;
+  } {
+    const codon = this.config.codon;
+    let promptContent: string;
+    let firstFileFrontmatter: PromptFrontmatter | undefined;
+
+    if (codon.promptFile) {
+      const files = Array.isArray(codon.promptFile) ? codon.promptFile : [codon.promptFile];
+      const parts: string[] = [];
+      for (let i = 0; i < files.length; i++) {
+        const rawContent = fs.readFileSync(files[i], "utf-8");
+        const parsed = parsePromptFrontmatter(rawContent);
+        parts.push(parsed.content);
+        // Only use frontmatter from first file
+        if (i === 0 && parsed.hasFrontmatter) {
+          firstFileFrontmatter = parsed.frontmatter;
+        }
+      }
+      promptContent = parts.join("\n\n");
+    } else if (codon.promptText) {
+      promptContent = codon.promptText;
+    } else {
+      throw new Error("No prompt file or text provided");
+    }
+
+    const processedContent = this.applyTemplateReplacements(promptContent);
+
+    // Strip HTML comments
+    const cleanContent = this.stripHtmlComments(processedContent);
+
+    if (cleanContent.length !== processedContent.length) {
+      this.config.logger.log(
+        `Stripped HTML comments from prompt (${processedContent.length} -> ${cleanContent.length} chars)`,
+        "debug",
+      );
+    }
+
+    if (firstFileFrontmatter) {
+      this.config.logger.log(`Prompt frontmatter: ${JSON.stringify(firstFileFrontmatter)}`);
+    }
+
+    return { content: cleanContent, frontmatter: firstFileFrontmatter };
+  }
+
+  /**
+   * Process prompt variables in a string (for exhaustion/extension prompts).
+   * Replaces template variables: <%PROJECT_DIR%>, <%EXECUTION_DIR%>, <%DATA_DIR%>
+   * Also strips HTML comments.
+   *
+   * @param prompt - Raw prompt text with template variables
+   * @returns Prompt with variables substituted and comments stripped
+   */
+  private processPromptVariables(prompt: string): string {
+    const processed = this.applyTemplateReplacements(prompt);
+    return this.stripHtmlComments(processed);
+  }
+
+  /**
+   * Apply template variable replacements to content.
+   * All workspace variables resolve to agentRootPath (where agents work).
+   *
+   * Supports:
+   * - <%AGENT_ROOT%>    - Canonical variable for agent workspace (recommended)
+   * - <%PROJECT_DIR%>   - Silent alias for AGENT_ROOT
+   * - <%EXECUTION_DIR%> - Silent alias for AGENT_ROOT
+   * - <%DATA_DIR%>      - Data directory (agentRootPath/read_only_data_source)
+   */
+  private applyTemplateReplacements(content: string): string {
+    return content
+      .replace(/<%AGENT_ROOT%>/g, this.config.agentRootPath)
+      .replace(/<%PROJECT_DIR%>/g, this.config.agentRootPath) // Silent alias
+      .replace(/<%EXECUTION_DIR%>/g, this.config.agentRootPath) // Silent alias
+      .replace(/<%DATA_DIR%>/g, this.promptDataPath);
+  }
+
+  /**
+   * Strip HTML comments from content.
+   * HTML comments (<!-- ... -->) are removed before sending to the LLM.
+   * Also consumes a trailing newline to avoid blank lines accumulating.
+   *
+   * @param content - Content with potential HTML comments
+   * @returns Content with comments stripped
+   */
+  private stripHtmlComments(content: string): string {
+    // Match HTML comments, including multiline, plus optional trailing newline
+    return content.replace(/<!--[\s\S]*?-->\r?\n?/g, "");
   }
 
   /**
    * Internal method to run an extension (resume session with exhaustion prompt).
    *
-   * Uses the same spawn() method as initial run, but with exhaustionPrompt option.
+   * Uses the same spawn() method as initial run, but with isExtension set.
    * This activates exhaustion mode: appends to log, forces resume.
    */
   private async runExtension(sessionId: SessionId, exhaustionPrompt: string): Promise<void> {
-    await this.spawnCodonProcess(sessionId, {
-      logPath: this.logPath,
-      exhaustionPrompt,
-    });
+    await this.spawnCodonProcess(sessionId, exhaustionPrompt);
 
-    const pid = this.processManager.getPid();
     this.config.logger.log(
-      `CodonRunner: Extension spawned for codon ${this.config.codonId} (PID: ${pid})`,
+      `CodonRunner: Extension spawned for codon ${this.config.codonId}`,
       "info",
     );
 
-    // Log parser continues running (already started during initial run)
+    // The manager appends and delivers only the extension's new records.
   }
 
   /**
@@ -920,14 +824,9 @@ export class CodonRunner extends TypedEventEmitter<CodonRunnerEvents> {
     this.extensionCount = 0;
     this.resultMessageReceived = false;
     this.errorResultReceived = false;
-    this.errorResultText = "";
-    this.resultTimeoutError = undefined;
-    this.assistantTimeoutError = undefined;
-    this.crashError = undefined;
+    this.lastOutcome = undefined;
+    this.sessionEstablished = false;
     this.currentSessionId = null;
-    // Establishment is tracked per attempt: a fresh run starts not-established.
-    // (Not reset in performExtension — an extension continues the same session.)
-    this.systemMessageReceived = false;
 
     this.config.logger.log(
       `CodonRunner: Starting execution of codon ${this.config.codonId}`,
@@ -939,20 +838,9 @@ export class CodonRunner extends TypedEventEmitter<CodonRunnerEvents> {
     // later tool-driven updates.
     await this.fileTracker.initialize();
 
-    await this.spawnCodonProcess(previousSessionId || null, {
-      logPath: this.logPath,
-    });
+    await this.spawnCodonProcess(previousSessionId || null);
 
-    const pid = this.processManager.getPid();
-    this.config.logger.log(
-      `CodonRunner: Process spawned for codon ${this.config.codonId} (PID: ${pid})`,
-      "info",
-    );
-
-    // Start log parsing with delay
-    setTimeout(() => {
-      this.logParser.start();
-    }, TIMEOUTS.LOG_PARSER_DELAY_MS);
+    this.config.logger.log(`CodonRunner: Process spawned for codon ${this.config.codonId}`, "info");
   }
 
   /**
@@ -964,20 +852,20 @@ export class CodonRunner extends TypedEventEmitter<CodonRunnerEvents> {
   }
 
   /**
-   * Kill the running process gracefully (SIGTERM with wait and SIGKILL escalation).
+   * Stop the session and wait for the attempt to end (complete log, exit event).
    */
-  async kill(signal: NodeJS.Signals = "SIGTERM"): Promise<void> {
+  async kill(): Promise<void> {
     if (!this.isCleanedUp && this.processManager) {
       this.config.logger.log(
-        `CodonRunner: Killing process for codon ${this.config.codonId} with ${signal}`,
+        `CodonRunner: Killing session for codon ${this.config.codonId}`,
         "info",
       );
-      await this.processManager.kill(signal);
+      await this.processManager.kill();
     }
   }
 
   /**
-   * Force-kill the running process immediately (SIGKILL for shims, abort for SDK).
+   * Stop the session immediately without waiting for recording to finish.
    * Used by forceShutdown() when the user presses q/Ctrl+C a second time.
    */
   async forceKill(): Promise<void> {
@@ -998,84 +886,18 @@ export class CodonRunner extends TypedEventEmitter<CodonRunnerEvents> {
   }
 
   /**
-   * Get the process ID (if running)
-   */
-  getPid(): number | undefined {
-    return this.processManager?.getPid();
-  }
-
-  /**
-   * Classify the current attempt's failure evidence. Pure over the recorded
-   * evidence, so every caller gets the same answer for the same evidence.
-   */
-  private deriveFailure(): { reason: FailureReason; error?: Error } | undefined {
-    return deriveAttemptFailure({
-      errorResultText: this.errorResultText,
-      resultTimeoutError: this.resultTimeoutError,
-      assistantTimeoutError: this.assistantTimeoutError,
-      crashError: this.crashError,
-      sessionEstablished: this.getSystemMessageReceived(),
-    });
-  }
-
-  /**
    * The per-attempt outcome (see CodonOutcome), read once by the runtime in
    * handleCodonComplete. All evidence is recorded before an exit can be
    * emitted, so this is final by the time `exit` fires.
    */
   getOutcome(): CodonOutcome {
-    const derived = this.deriveFailure();
     return {
       resultReceived: this.resultMessageReceived,
       success: this.successResultReceived,
       errorResultReceived: this.errorResultReceived,
-      failureReason: derived?.reason,
-      failureError: derived?.error,
-      sessionEstablished: this.getSystemMessageReceived(),
+      failureReason: this.lastOutcome?.failure,
+      sessionEstablished: this.sessionEstablished,
     };
-  }
-
-  /**
-   * Whether the agent session was established (first system/init message
-   * observed). Gates the retriability of unrecognized crashes: dying before
-   * establishment is a local setup failure.
-   *
-   * ORs the log-parser-fed flag with the SDK managers' synchronous
-   * `getSessionEstablished()`: both SDKs emit "error" without force-parsing
-   * the log, so the parser-fed flag can lag a genuine establishment and
-   * misclassify an established-session crash as a permanent pre-session
-   * failure, skipping onFailure: "retry".
-   */
-  getSystemMessageReceived(): boolean {
-    return (
-      this.systemMessageReceived ||
-      ((this.processManager instanceof ClaudeAgentSDKManager ||
-        this.processManager instanceof PiSdkManager) &&
-        this.processManager.getSessionEstablished())
-    );
-  }
-
-  /**
-   * Whether this attempt's result message has been parsed out of the log.
-   *
-   * Used by `handleCodonComplete` to decide when the parser has genuinely
-   * caught up: on every exit path `emitExit` force-parses the log before the
-   * exit event fires, so this is normally already true when the runtime's
-   * completion handler runs — the exception is a result line still buffered in
-   * the manager's write stream at that moment, which the next `parseLog()`
-   * picks up.
-   */
-  hasResultMessage(): boolean {
-    return this.resultMessageReceived;
-  }
-
-  /**
-   * Synchronously re-parse the codon log from the parser's last position.
-   * Idempotent and cheap; exists so the completion path can drain the log on
-   * demand instead of sleeping for a poll interval.
-   */
-  parseLog(): void {
-    this.logParser.parseNow();
   }
 
   /** Most recent watched-file activity for state.snapshot. */
@@ -1104,8 +926,8 @@ export class CodonRunner extends TypedEventEmitter<CodonRunnerEvents> {
   /**
    * Get the prompt frontmatter (if any was parsed from the prompt file)
    */
-  getPromptFrontmatter(): import("./prompt-frontmatter.js").PromptFrontmatter | undefined {
-    return this.processManager?.promptFrontmatter;
+  getPromptFrontmatter(): PromptFrontmatter | undefined {
+    return this.promptFrontmatter;
   }
 
   /**
@@ -1128,8 +950,7 @@ export class CodonRunner extends TypedEventEmitter<CodonRunnerEvents> {
       "info",
     );
     this.config.logger.log(
-      `[CodonRunner.cleanup] hasProcessManager=${!!this
-        .processManager}, hasLogParser=${!!this.logParser}`,
+      `[CodonRunner.cleanup] hasProcessManager=${!!this.processManager}`,
       "info",
     );
 
@@ -1145,19 +966,18 @@ export class CodonRunner extends TypedEventEmitter<CodonRunnerEvents> {
       "debug",
     );
 
-    // Stop log parser
-    if (this.logParser) {
-      this.logParser.stop();
+    // Stop message delivery and close the manager's recording. No message
+    // can arrive after this.
+    if (this.processManager) {
+      await this.processManager.dispose();
     }
 
-    // No parser callback can add more work after stop(). Drain before runtime
-    // listeners are removed so late tree updates are not silently dropped.
+    // No message handler can add more work after dispose(). Drain before
+    // runtime listeners are removed so late tree updates are not silently dropped.
     await this.fileTracker.close();
 
-    // Clean up process manager
     if (this.processManager) {
       this.processManager.removeAllListeners();
-      await this.processManager.closeLogStream();
     }
 
     // Unsubscribe from shared Budget instance to prevent listener leaks
@@ -1173,4 +993,136 @@ export class CodonRunner extends TypedEventEmitter<CodonRunnerEvents> {
       "info",
     );
   }
+}
+
+/**
+ * Schema for allowed frontmatter fields.
+ * Strict validation - rejects unknown fields.
+ */
+const promptFrontmatterSchema = z
+  .object({
+    name: z.string().optional().describe("Display name for the prompt"),
+    description: z.string().optional().describe("What this prompt does"),
+    tags: z.array(z.string()).optional().describe("For categorization"),
+    version: z.string().optional().describe("Prompt version"),
+    author: z.string().optional().describe("Who wrote the prompt"),
+  })
+  .strict();
+
+type PromptFrontmatter = z.infer<typeof promptFrontmatterSchema>;
+
+interface ParsedPrompt {
+  /** The prompt content without frontmatter */
+  content: string;
+  /** Parsed frontmatter metadata (undefined if no frontmatter) */
+  frontmatter?: PromptFrontmatter;
+  /** Whether the file had frontmatter */
+  hasFrontmatter: boolean;
+}
+
+/**
+ * Parse a simple YAML frontmatter value.
+ * Handles strings, numbers, arrays (inline only).
+ */
+function parseYamlValue(value: string): string | string[] | undefined {
+  const trimmed = value.trim();
+
+  // Handle inline arrays: [item1, item2]
+  if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+    const inner = trimmed.slice(1, -1);
+    if (!inner.trim()) return [];
+    return inner.split(",").map((item) => {
+      const cleaned = item.trim();
+      // Remove quotes if present
+      if (
+        (cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+        (cleaned.startsWith("'") && cleaned.endsWith("'"))
+      ) {
+        return cleaned.slice(1, -1);
+      }
+      return cleaned;
+    });
+  }
+
+  // Handle quoted strings
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1);
+  }
+
+  return trimmed || undefined;
+}
+
+/**
+ * Parse frontmatter from markdown content.
+ * Returns the content without frontmatter and the parsed metadata.
+ *
+ * @param rawContent - Raw markdown content (may include frontmatter)
+ * @returns Parsed prompt with content and optional frontmatter
+ * @throws Error if frontmatter has invalid fields
+ */
+function parsePromptFrontmatter(rawContent: string): ParsedPrompt {
+  // Check if content starts with frontmatter delimiter
+  if (!rawContent.startsWith("---")) {
+    return {
+      content: rawContent,
+      hasFrontmatter: false,
+    };
+  }
+
+  // Find the closing delimiter
+  const endDelimiter = rawContent.indexOf("---", 3);
+  if (endDelimiter === -1) {
+    // No closing delimiter, treat as normal content
+    return {
+      content: rawContent,
+      hasFrontmatter: false,
+    };
+  }
+
+  // Extract frontmatter section
+  const frontmatterRaw = rawContent.slice(3, endDelimiter).trim();
+  const content = rawContent.slice(endDelimiter + 3).trim();
+
+  // Parse simple YAML key: value pairs
+  const data: Record<string, unknown> = {};
+  const lines = frontmatterRaw.split("\n");
+
+  for (const line of lines) {
+    const trimmedLine = line.trim();
+    if (!trimmedLine || trimmedLine.startsWith("#")) continue;
+
+    const colonIndex = trimmedLine.indexOf(":");
+    if (colonIndex === -1) continue;
+
+    const key = trimmedLine.slice(0, colonIndex).trim();
+    const value = trimmedLine.slice(colonIndex + 1);
+    const parsed = parseYamlValue(value);
+
+    if (parsed !== undefined) {
+      data[key] = parsed;
+    }
+  }
+
+  // Validate against schema (strict - rejects unknown fields)
+  const result = promptFrontmatterSchema.safeParse(data);
+
+  if (!result.success) {
+    const errors = result.error.issues.map((issue) => {
+      if (issue.code === "unrecognized_keys") {
+        const keys = (issue as z.ZodIssue & { keys?: string[] }).keys?.join(", ");
+        return `Unknown frontmatter field(s): ${keys}. Allowed fields: name, description, tags, version, author`;
+      }
+      return `${issue.path.join(".")}: ${issue.message}`;
+    });
+    throw new Error(`Invalid prompt frontmatter:\n${errors.join("\n")}`);
+  }
+
+  return {
+    content,
+    frontmatter: result.data,
+    hasFrontmatter: true,
+  };
 }

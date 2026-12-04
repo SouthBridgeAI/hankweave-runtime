@@ -47,7 +47,7 @@ function noteText(model: ModelInfo): string | undefined {
 
 export interface ReportRow {
   model: ModelInfo;
-  /** "claude-agent-sdk", "pi", "ai-sdk". */
+  /** "pi" or "ai-sdk". */
   harness: string;
   /** "codon" or "sentinel". */
   use: string;

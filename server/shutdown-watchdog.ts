@@ -2,8 +2,8 @@
  * Shutdown watchdog: the force-exit backstop for graceful shutdown.
  *
  * Without it, any single awaited shutdown step that never resolves (a wedged
- * process kill, an in-flight SDK stream teardown, a hung sentinel/telemetry
- * flush, a pending state transition) would leave a run that already detected a
+ * process kill, an in-flight SDK stream teardown, a hung sentinel flush, a
+ * pending state transition) would leave a run that already detected a
  * fatal condition hanging forever instead of exiting.
  *
  * Cleanup and journal finalization have separate bounded windows. After

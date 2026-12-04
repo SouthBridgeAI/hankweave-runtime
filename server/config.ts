@@ -9,10 +9,9 @@ import {
 import { describeIgnoredEntries, HankConfigFile, HankDir, type HankRef } from "./hank-dir.js";
 import { hankweaveEnvEntries } from "./hankweave-env.js";
 import { type ModelInfo, Models, modelsBlockSchema, type PriceStatus } from "./llm/index.js";
-import { type TelemetryConfig, telemetryConfigSchema } from "./telemetry/telemetry-types.js";
 import { CodonId } from "./types/branded-types.js";
 import type { AllocationMode, OnExceededPolicy } from "./types/budget-types.js";
-import type { ModelName, ShimSelfTestResult } from "./types/types.js";
+import type { ModelName } from "./types/types.js";
 import {
   checkRegularFile,
   codonOwnRefs,
@@ -38,14 +37,13 @@ const PACKAGE_VERSION = getMetadata().version;
 
 export const TIMEOUTS = {
   RESULT_MESSAGE_MS: 30000, // 30 seconds to wait for result message
-  PROCESS_KILL_GRACE_MS: 5000, // 5 seconds grace period before SIGKILL
-  LOG_PARSER_DELAY_MS: 100, // 100ms delay for log parsing
   CODON_CLEANUP_DELAY_MS: 100, // 100ms delay for codon cleanup
   SELF_TEST_TIMEOUT_MS: process.platform === "win32" ? 60000 : 30000, // 60s on Windows, 30s elsewhere
   // Backstop for graceful shutdown: if any awaited shutdown step (process kill,
-  // sentinel/telemetry flush, pending state transitions, event-journal drain)
+  // sentinel flush, pending state transitions, event-journal drain)
   // wedges, force-exit the process after this bound so a detected-fatal run can
-  // never hang forever. Generous margin over PROCESS_KILL_GRACE_MS + flushes.
+  // never hang forever. Allow for the harness's two 5-second cancellation
+  // grace periods (cooperative abort, then recording finalization) plus flushes.
   SHUTDOWN_WATCHDOG_MS: 30000, // 30 seconds
 } as const;
 
@@ -903,7 +901,7 @@ export const codonObjectSchema = z.object({
     .describe(
       "Max seconds between agent events before the session aborts (idle timeout). " +
         "Overrides hank-level and runtime defaults. If unset, falls back to hank override, runtime config, " +
-        "or the built-in default (180s for Anthropic models via the Claude SDK, 120s for other providers via the embedded Pi SDK). " +
+        "or the built-in default (120s for every provider; while a tool call is in flight the floor is 300s). " +
         "An idle-timeout abort is a retriable failure, so onFailure: 'retry' applies.",
     ),
   budget: z
@@ -1531,7 +1529,6 @@ export const runtimeConfigSchema = z
     port: z.number().int().positive().optional().describe("WebSocket server port"),
     autostart: z.boolean().optional().describe("If true, run immediately on client connect"),
     showCosts: z.boolean().optional().describe("If true, display cost data in the TUI"),
-    withoutProxy: z.boolean().optional().describe("Bypass internal LLM proxy"),
 
     // Model & API
     model: z
@@ -1541,21 +1538,9 @@ export const runtimeConfigSchema = z
       .describe(
         "Model for every codon, replacing each codon's own model. Written like a codon's model: '<provider>/<model>', e.g. 'anthropic/claude-sonnet-5-5'. Checked with its harness at startup.",
       ),
-    anthropicBaseUrl: z
-      .string()
-      .url()
-      .optional()
-      .describe("Custom Anthropic API base URL (for corporate proxies)"),
-
     // Resources & Limits
     outputDirectory: z.string().optional().describe("Where to put results (relative to CWD)"),
     executionBaseDir: z.string().optional().describe("Where to create temp execution environments"),
-    logParsingInterval: z
-      .number()
-      .int()
-      .positive()
-      .optional()
-      .describe("Interval for parsing Claude log files (milliseconds)"),
     dataHashTimeLimit: z
       .number()
       .int()
@@ -1569,7 +1554,7 @@ export const runtimeConfigSchema = z
       .max(255, "Idle timeout must be at most 255")
       .optional()
       .describe(
-        "Idle timeout for WebSocket and proxy servers in seconds (0-255). This is the maximum amount of time a connection is allowed to be idle before the server closes it. A connection is idling if there is no data sent or received.",
+        "Idle timeout for the WebSocket server in seconds (0-255). This is the maximum amount of time a connection is allowed to be idle before the server closes it. A connection is idling if there is no data sent or received.",
       ),
     shimIdleTimeout: z
       .number()
@@ -1614,9 +1599,6 @@ export const runtimeConfigSchema = z
 
     // Sentinel System
     sentinel: sentinelSettingsSchema.optional().describe("Sentinel system configuration"),
-
-    // Telemetry
-    telemetry: telemetryConfigSchema.optional().describe("Telemetry configuration"),
 
     // Budget
     budget: z
@@ -1701,19 +1683,9 @@ export type RuntimeConfig = z.infer<typeof runtimeConfigSchema>;
 export interface HankweaveConfig
   extends Omit<
     Required<RuntimeConfig>,
-    | "model"
-    | "anthropicBaseUrl"
-    | "ignoreRigFailures"
-    | "outputDirectory"
-    | "telemetry"
-    | "shimIdleTimeout"
-    | "budget"
-    | "models"
+    "model" | "ignoreRigFailures" | "outputDirectory" | "shimIdleTimeout" | "budget" | "models"
   > {
   // Fields from RuntimeConfig that remain optional
-  /** Optional custom base URL for Anthropic API (e.g., for proxies or gateways) */
-  anthropicBaseUrl?: string;
-
   /** Default shim idle timeout in seconds (optional) */
   shimIdleTimeout?: number;
 
@@ -1739,9 +1711,6 @@ export interface HankweaveConfig
    * renaming with _N_timestamp suffixes. Default: false (rename on conflict).
    */
   overwriteOutput?: boolean;
-
-  /** Telemetry configuration from hankweave.json */
-  telemetry?: TelemetryConfig;
 
   /** Resolved budget config (merged from runtime and hank overrides) */
   budget?: {
@@ -1847,14 +1816,12 @@ export const DEFAULT_CONFIG: Omit<
   executionBaseDir: path.join(os.homedir(), ".hankweave-executions"),
   socketLogFile: ".hankweave/logs/websocket.log",
   serverLogFile: ".hankweave/logs/server.log",
-  logParsingInterval: 1000, // Check for new log entries every second
   autostart: true, // Default to current behavior
   showCosts: false, // Only show cost data in TUI when HANKWEAVE_RUNTIME_SHOW_COSTS is set
   dataHashTimeLimit: 5000, // 5 seconds for directory hashing
   toolResultTruncateLength: 2500, // Default truncation length for tool results
-  withoutProxy: true, // Proxy disabled by default (enable with --proxy)
   handshakeHistoryLimit: 50, // Maximum recent events to include in handshake response
-  idleTimeout: 0, // 0 seconds idle timeout (ie no timeout) for WebSocket and proxy servers (0-255)
+  idleTimeout: 0, // 0 seconds idle timeout (ie no timeout) for the WebSocket server (0-255)
   dietOnFinalize: true, // Compress finished runs' journals at shutdown (events.jsonl diet P4); restore with --restore-journal
   journalDietThresholdBytes: 4096, // Fixed threshold for CAS extraction; not documented as tunable
   // Informational only: model validation reads hankweave.json and the env var
@@ -2021,6 +1988,7 @@ export function loadRuntimeConfig(runtimeConfigPath?: string): RuntimeConfig {
       throw new Error("is not a regular file");
     }
     const rawConfig = JSON.parse(source.bytes.toString("utf-8"));
+    warnAndDropDeprecatedTelemetry(rawConfig, configPath);
 
     // Validate with runtimeConfigSchema
     const result = runtimeConfigSchema.safeParse(rawConfig);
@@ -2044,6 +2012,19 @@ export function loadRuntimeConfig(runtimeConfigPath?: string): RuntimeConfig {
       `Failed to load runtime config from ${configPath}: ${(error as Error).message}`,
     );
   }
+}
+
+/**
+ * Hankweave 0.14 stopped collecting usage data. A leftover `telemetry` block
+ * in hankweave.json is accepted with a warning and ignored until 0.15, which
+ * rejects it as an unknown key.
+ */
+function warnAndDropDeprecatedTelemetry(rawConfig: unknown, configPath: string): void {
+  if (!rawConfig || typeof rawConfig !== "object" || !("telemetry" in rawConfig)) return;
+  delete (rawConfig as Record<string, unknown>).telemetry;
+  console.warn(
+    `⚠️  ${configPath}: "telemetry" is deprecated and ignored (Hankweave no longer collects telemetry). Remove it; Hankweave 0.15 will reject it.`,
+  );
 }
 
 /**
@@ -2080,7 +2061,6 @@ export function loadHankweaveRuntimeEnvVars(): RuntimeConfig {
     // Boolean fields
     if (
       key === "autostart" ||
-      key === "withoutProxy" ||
       key === "showCosts" ||
       key === "enablePersistence" ||
       key === "waitForAllHealthChecks" ||
@@ -2094,7 +2074,6 @@ export function loadHankweaveRuntimeEnvVars(): RuntimeConfig {
     // Number fields
     if (
       key === "port" ||
-      key === "logParsingInterval" ||
       key === "dataHashTimeLimit" ||
       key === "healthCheckGracePeriodMs" ||
       key === "idleTimeout" ||
@@ -2701,13 +2680,6 @@ export interface ValidationResult {
       variables: Record<string, string>;
     }>;
   };
-  shimSelfTests?: Array<{
-    modelId: string;
-    modelName: string;
-    provider: string;
-    passed: boolean;
-    result: ShimSelfTestResult;
-  }>;
   /** Hank-level budget config for display in the budget resolution table */
   hankBudget?: {
     maxDollars?: number;
@@ -3215,12 +3187,9 @@ export async function validateHank(options: {
 
   // Harness prerequisites (SDK, credentials, the harness's own catalog) were
   // checked per model before any config was parsed (spec 72: Models.load);
-  // a failure there already failed the model's validation above. The steps
-  // that confirmed each codon model feed --validate output and telemetry.
+  // a failure there already failed the model's validation above.
   if (skipSelfTests) {
     logger.log("Skipping model harness checks (replay mode: no provider calls are made)");
-  } else {
-    result.shimSelfTests = Models.current().harnessReports();
   }
 
   // Budget preflight warnings

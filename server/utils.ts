@@ -331,7 +331,7 @@ const FALLBACK_VERSION = "1.0.0";
  * Works in both development (reads from filesystem) and compiled executable
  * (uses build-time constants) contexts.
  *
- * In compiled mode: Uses BUILD_VERSION, BUILD_DATE, BUILD_TARGET constants
+ * In compiled mode (or a bundle built with them): Uses BUILD_VERSION, BUILD_DATE, BUILD_TARGET constants
  * In dev mode: Reads from package.json
  *
  * @returns AppMetadata instance, or metadata with fallback version
@@ -340,9 +340,9 @@ export function getMetadata(): AppMetadata {
   if (cachedMetadata) return cachedMetadata;
 
   try {
-    // For compiled executables, use build-time constants
-    // These are injected via Bun's --define flag and replaced at compile-time
-    if (isCompiledExecutable()) {
+    // For compiled executables and built bundles (a host's, such as Langton's), use build-time
+    // constants. These are injected via Bun's --define flag and replaced at compile-time
+    if (isCompiledExecutable() || typeof BUILD_VERSION !== "undefined") {
       try {
         // Build-time constants are compile-time replacements
         // They will be replaced with their actual values during compilation
@@ -437,7 +437,8 @@ export interface StartupInfo {
   sourcePath: string;
   executionPath: string;
   linkType: string;
-  sdks: Array<{ name: string; version: string; cached: boolean }>;
+  /** The embedded codon runtime and its version. */
+  runtime: { name: string; version: string };
 }
 
 /**
@@ -451,17 +452,10 @@ export function renderStartupInfo(info: StartupInfo): void {
   const sourceBasename = path.basename(info.sourcePath);
   const shortExecPath = shortenPath(info.executionPath);
 
-  // Format SDKs line
-  const sdkParts = info.sdks.map((sdk) => {
-    const status = sdk.cached ? "✓" : "↓";
-    return `${sdk.name} ${sdk.version} ${status}`;
-  });
-  const sdksLine = sdkParts.join("  ");
-
   console.log(`${c.dim}${status}:${c.reset} ${info.executionId}`);
-  console.log(`  Source ${c.dim}→${c.reset} ${sourceBasename}`);
-  console.log(`  Exec   ${c.dim}→${c.reset} ${shortExecPath}`);
-  console.log(`  SDKs   ${c.dim}→${c.reset} ${sdksLine}`);
+  console.log(`  Source  ${c.dim}→${c.reset} ${sourceBasename}`);
+  console.log(`  Exec    ${c.dim}→${c.reset} ${shortExecPath}`);
+  console.log(`  Runtime ${c.dim}→${c.reset} ${info.runtime.name} ${info.runtime.version}`);
   console.log();
 }
 

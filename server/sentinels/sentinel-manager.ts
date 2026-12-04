@@ -1,6 +1,7 @@
 import { promises as fs } from "node:fs";
 import * as path from "node:path";
 import { generateObject, generateText } from "ai";
+import { isModelCatalogOffline } from "../model-catalog-settings.js";
 import type { FileUpdatedEventData, ServerEvent } from "../schemas/event-schemas.js";
 import { type CodonId, EventId } from "../types/branded-types.js";
 import type {
@@ -26,6 +27,12 @@ export interface SentinelManagerOptions {
    * provider stays unchecked and model-backed sentinels are skipped.
    */
   skipProviderHealthChecks?: boolean;
+  /**
+   * The models the hank's sentinels name, when the caller knows them (the
+   * runtime does): health checks then cover only their providers, and none
+   * run when the list is empty. Left out, every configured provider is checked.
+   */
+  sentinelModels?: readonly string[];
   rootDirectory?: string; // Root directory for sentinel files (default: current working directory)
   /**
    * Resolves the body a `file.updated` event described (fingerprint-events
@@ -95,6 +102,28 @@ export class SentinelManager {
     this.providerInitPromise = this.initializeProviderRegistry(options.waitForHealthChecks);
   }
 
+  /**
+   * Which providers to health-check: `{ only }` (undefined `only` for every
+   * configured one), or undefined when none should be asked — no sentinel
+   * names a provider's model, or noOnlineModelChecks is on, in which case the
+   * sentinels' providers count healthy unasked.
+   */
+  private providersToCheck(): { only?: ReadonlySet<string> } | undefined {
+    const only =
+      this.options.sentinelModels &&
+      this.providerRegistry.providersForModels(this.options.sentinelModels);
+    if (only?.size === 0) {
+      this.logger?.log("No sentinel names a provider's model: no provider health checks", "info");
+      return undefined;
+    }
+    if (isModelCatalogOffline()) {
+      this.providerRegistry.assumeHealthy(only);
+      this.logger?.log("noOnlineModelChecks: providers used without a health check", "info");
+      return undefined;
+    }
+    return { only };
+  }
+
   private async initializeProviderRegistry(waitForHealthChecks = false): Promise<void> {
     if (this.options.skipProviderHealthChecks) {
       this.logger?.log("Skipping provider health checks (replay: no provider calls)", "info");
@@ -103,9 +132,12 @@ export class SentinelManager {
     try {
       this.logger?.log("Initializing LLM Provider Registry", "info");
 
+      const toCheck = this.providersToCheck();
+      if (!toCheck) return;
+
       // Perform health checks
       this.healthCheckPromise = this.providerRegistry
-        .performHealthChecks()
+        .performHealthChecks(toCheck.only)
         .then((statuses) => {
           const healthy = Array.from(statuses.values()).filter(
             (s) => s.status === "available" && s.healthy,

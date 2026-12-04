@@ -7,7 +7,7 @@ import * as fs from "node:fs";
 // -------------
 
 // Types for Claude JSONL log entries
-export interface ClaudeLogEntry {
+export interface CodonLogEntry {
   type: string;
   subtype?: string;
   session_id?: string;
@@ -31,18 +31,18 @@ export interface ClaudeLogEntry {
   total_cost_usd?: number;
 }
 
-export function parseJSONL(content: string): ClaudeLogEntry[] {
+export function parseJSONL(content: string): CodonLogEntry[] {
   return content
     .split("\n")
     .filter((line) => line.trim())
     .map((line) => {
       try {
-        return JSON.parse(line) as ClaudeLogEntry;
+        return JSON.parse(line) as CodonLogEntry;
       } catch {
         return null;
       }
     })
-    .filter((item): item is ClaudeLogEntry => item !== null);
+    .filter((item): item is CodonLogEntry => item !== null);
 }
 
 // -------------
@@ -84,6 +84,6 @@ export function extractPathsFromTree(tree: FileNode[]): string[] {
   return paths;
 }
 
-export function readJSONLFile(filePath: string): ClaudeLogEntry[] {
+export function readJSONLFile(filePath: string): CodonLogEntry[] {
   return parseJSONL(fs.readFileSync(filePath, "utf-8"));
 }

@@ -8,15 +8,22 @@ export async function buildCli(outdir: string): Promise<BuildOutput> {
     target: "node",
     format: "esm",
     minify: true,
+    // Built for us, not shipped: package.json's "files" leaves dist/index.js.map
+    // out. To read a user's minified stack trace, build the release's tag (the
+    // pinned Bun and the lockfile make it byte-identical) and use this map.
     sourcemap: "external",
     splitting: false, // Single file bundle for easier distribution
+    metafile: true, // scripts/build.ts lists the inlined packages in dist/THIRD_PARTY_LICENSES
 
     // Keep these as external - they're runtime dependencies
     // Most packages will be bundled for portability and minification
     external: [
-      // Keep AI SDK packages external - they have their own dependencies
-      "@anthropic-ai/claude-agent-sdk",
+      // Keep AI SDK packages external - they have their own dependencies.
+      // Bedrock above all: it imports @ai-sdk/anthropic/internal and pins the
+      // exact anthropic it was built against, which npm honours only when
+      // Bedrock is installed as itself rather than inlined here.
       "ai",
+      "@ai-sdk/amazon-bedrock",
       "@ai-sdk/anthropic",
       "@ai-sdk/google",
       "@ai-sdk/groq",

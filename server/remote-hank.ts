@@ -70,6 +70,13 @@ export interface HankSummary {
   ref: string;
 }
 
+/** Hosts an https:// hank URL may name (with or without www.). */
+const KNOWN_HOSTS: Record<string, true> = {
+  "github.com": true,
+  "gitlab.com": true,
+  "bitbucket.org": true,
+};
+
 /**
  * Check if a path looks like a remote repository URL.
  *
@@ -86,10 +93,11 @@ export interface HankSummary {
  * @returns true if it looks like a remote URL
  */
 export function isRemoteHankUrl(hankPath: string): boolean {
-  // HTTPS URLs
+  // HTTPS URLs on a known host. The host itself, never a substring of the URL:
+  // https://evil.example/github.com/org/repo is on evil.example.
   if (hankPath.startsWith("https://") || hankPath.startsWith("http://")) {
-    const knownHosts = ["github.com", "gitlab.com", "bitbucket.org"];
-    return knownHosts.some((host) => hankPath.includes(host));
+    if (!URL.canParse(hankPath)) return false;
+    return Object.hasOwn(KNOWN_HOSTS, new URL(hankPath).hostname.replace(/^www\./, ""));
   }
 
   // SSH URLs (git@host:user/repo)

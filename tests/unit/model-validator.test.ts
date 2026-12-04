@@ -20,9 +20,10 @@
 import { describe, expect, test } from "bun:test";
 import { CodonRunner } from "../../server/codon-runner";
 import { normalizeLegacyProviderModelInfo } from "../../server/config-validation/model-validator";
+import { selectHarness } from "../../server/harness/dispatch";
+import { toPiTarget } from "../../server/harness/pi/provider-ids";
 import { type ModelInfo, Models } from "../../server/llm/index";
 import { modelInfoSchema } from "../../server/llm/internal/models-dev-schema";
-import { selectHarness, toPiTarget } from "../../server/provider-ids";
 
 function makeModelInfo(providerId: string, modelId: string): ModelInfo {
   return {
@@ -76,15 +77,30 @@ describe("normalizeLegacyProviderModelInfo", () => {
     );
   });
 
-  test("a legacy pi-forced Anthropic entry re-routes to the agent-sdk (documented change)", () => {
+  test("a legacy pi-encoded Anthropic entry splits without an explicit runner choice", () => {
     // Persisted plans don't record whether "pi" was user-forced, so legacy
-    // entries are treated as routing-derived: the override is dropped.
+    // entries are treated as routing-derived: no override is set. Pi runs
+    // Anthropic either way.
     const normalized = normalizeLegacyProviderModelInfo(
       makeModelInfo("pi", "anthropic/claude-opus-4-7"),
     );
     expect(normalized.providerId).toBe("anthropic");
     expect(normalized.modelId).toBe("claude-opus-4-7");
-    expect(selectHarness(normalized)).toBe("claude-agent-sdk");
+    expect(normalized.harnessOverride).toBeUndefined();
+    expect(selectHarness(normalized)).toBe("pi");
+  });
+
+  test("an explicit pi runner choice survives a save and restore", () => {
+    const implicit = resolve("anthropic/claude-haiku-4-5");
+    const explicit = resolve("pi/anthropic/claude-haiku-4-5");
+    const restore = (model: ModelInfo) =>
+      normalizeLegacyProviderModelInfo(modelInfoSchema.parse(JSON.parse(JSON.stringify(model))));
+    const restoredImplicit = restore(implicit);
+    const restoredExplicit = restore(explicit);
+    expect(restoredImplicit.providerId).toBe(restoredExplicit.providerId);
+    expect(restoredImplicit.modelId).toBe(restoredExplicit.modelId);
+    expect(restoredImplicit.harnessOverride).toBeUndefined();
+    expect(restoredExplicit.harnessOverride).toBe("pi");
   });
 
   test("legacy opencode qualified model splits into the real provider", () => {
@@ -150,7 +166,7 @@ describe("normalizeLegacyProviderModelInfo", () => {
 });
 
 describe("CodonRunner.canRun and selectHarness", () => {
-  test("canRun accepts anthropic (agent-sdk harness)", () => {
+  test("canRun accepts anthropic", () => {
     expect(CodonRunner.canRun(makeModelInfo("anthropic", "claude-sonnet-4-6"))).toBe(true);
   });
 
@@ -178,16 +194,14 @@ describe("CodonRunner.canRun and selectHarness", () => {
     }
   });
 
-  test("selectHarness routes non-anthropic providers to pi", () => {
+  test("selectHarness routes every provider Pi runs to pi", () => {
     expect(selectHarness({ providerId: "google", modelId: "gemini-2.5-pro" })).toBe("pi");
     expect(selectHarness({ providerId: "openai", modelId: "gpt-5.2" })).toBe("pi");
     expect(selectHarness({ providerId: "deepseek", modelId: "deepseek-v4-pro" })).toBe("pi");
+    expect(selectHarness({ providerId: "anthropic", modelId: "claude-sonnet-4-6" })).toBe("pi");
   });
 
-  test("selectHarness routes anthropic to the agent-sdk unless pi is forced", () => {
-    expect(selectHarness({ providerId: "anthropic", modelId: "claude-sonnet-4-6" })).toBe(
-      "claude-agent-sdk",
-    );
+  test("an explicit pi runner choice selects pi", () => {
     expect(
       selectHarness({
         providerId: "anthropic",
@@ -208,33 +222,28 @@ describe("Amazon Bedrock routing", () => {
   const BEDROCK_HAIKU = "us.anthropic.claude-haiku-4-5-20251001-v1:0";
   const BEDROCK_DEEPSEEK = "us.deepseek.r1-v1:0";
 
-  test("selectHarness splits amazon-bedrock by model family", () => {
-    expect(selectHarness({ providerId: "amazon-bedrock", modelId: BEDROCK_HAIKU })).toBe(
-      "claude-agent-sdk",
-    );
-    expect(
-      selectHarness({ providerId: "amazon-bedrock", modelId: "anthropic.claude-haiku-4-5-v1:0" }),
-    ).toBe("claude-agent-sdk");
-    expect(
-      selectHarness({
-        providerId: "amazon-bedrock",
-        modelId: "global.anthropic.claude-opus-4-6-v1",
-      }),
-    ).toBe("claude-agent-sdk");
-    expect(selectHarness({ providerId: "amazon-bedrock", modelId: BEDROCK_DEEPSEEK })).toBe("pi");
+  test("selectHarness routes every amazon-bedrock family to pi", () => {
+    for (const modelId of [
+      BEDROCK_HAIKU,
+      "anthropic.claude-haiku-4-5-v1:0",
+      "global.anthropic.claude-opus-4-6-v1",
+      BEDROCK_DEEPSEEK,
+    ]) {
+      expect(selectHarness({ providerId: "amazon-bedrock", modelId })).toBe("pi");
+    }
   });
 
-  test("Anthropic-on-Bedrock resolves under amazon-bedrock and stays on the Agent SDK", () => {
+  test("Anthropic-on-Bedrock resolves under amazon-bedrock and runs on pi", () => {
     const model = resolve(`amazon-bedrock/${BEDROCK_HAIKU}`);
     expect(model.providerId).toBe("amazon-bedrock");
     expect(model.modelId).toBe(BEDROCK_HAIKU);
-    expect(selectHarness(model)).toBe("claude-agent-sdk");
+    expect(selectHarness(model)).toBe("pi");
     // CostTracker prices every model by "<providerId>/<modelId>".
     expect(model.cost?.input).toBe(1.1);
     expect(model.cost?.output).toBe(5.5);
   });
 
-  test("an explicit pi/ prefix forces Anthropic-on-Bedrock onto pi", () => {
+  test("an explicit pi/ prefix records the runner choice for Anthropic-on-Bedrock", () => {
     const model = resolve(`pi/amazon-bedrock/${BEDROCK_HAIKU}`);
     expect(model.providerId).toBe("amazon-bedrock");
     expect(model.modelId).toBe(BEDROCK_HAIKU);
@@ -257,7 +266,7 @@ describe("Amazon Bedrock routing", () => {
     }
   });
 
-  test("old-encoding Bedrock plans split and route by family", () => {
+  test("old-encoding Bedrock plans split and route to pi", () => {
     const deepseek = normalizeLegacyProviderModelInfo(
       makeModelInfo("pi", `amazon-bedrock/${BEDROCK_DEEPSEEK}`),
     );
@@ -270,7 +279,7 @@ describe("Amazon Bedrock routing", () => {
     );
     expect(haiku.providerId).toBe("amazon-bedrock");
     expect(haiku.modelId).toBe(BEDROCK_HAIKU);
-    expect(selectHarness(haiku)).toBe("claude-agent-sdk");
+    expect(selectHarness(haiku)).toBe("pi");
   });
 });
 

@@ -8,7 +8,10 @@
  */
 
 import { describe, expect, test } from "bun:test";
-import { makeAssistantMessage, type PiAssistantMessage } from "../../server/pi-translation.js";
+import {
+  makeAssistantMessage,
+  type PiAssistantMessage,
+} from "../../server/harness/pi/translation.js";
 
 function translate(stopReason: string | undefined) {
   const message: PiAssistantMessage = { role: "assistant", content: [], stopReason };

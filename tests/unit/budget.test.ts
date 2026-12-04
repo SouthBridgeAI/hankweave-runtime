@@ -7,7 +7,7 @@
 //  */
 
 import { describe, expect, test } from "bun:test";
-import { Budget, type BudgetConfig, type BudgetTelemetryReporter } from "../../server/budget.js";
+import { Budget, type BudgetConfig } from "../../server/budget.js";
 import type { Codon } from "../../server/config.js";
 import type { CostTrackerEvents } from "../../server/cost-tracker.js";
 import type { ExecutionCodonEntry } from "../../server/execution-planner.js";
@@ -1874,115 +1874,5 @@ describe("Budget - watchdog timer", () => {
     expect(events[0].codonId).toBe("loop-codon");
     expect(events[0].info.currency).toBe("duration");
     budget.completeCodon("loop-codon" as CodonId, 0);
-  });
-});
-
-// =============================================================================
-// Telemetry reporter integration
-// =============================================================================
-
-function createMockTelemetry() {
-  const calls = {
-    budgetSet: [] as Parameters<BudgetTelemetryReporter["reportBudgetSet"]>[0][],
-    budgetExceeded: [] as Parameters<BudgetTelemetryReporter["reportBudgetExceeded"]>[0][],
-  };
-  const reporter: BudgetTelemetryReporter = {
-    reportBudgetSet: (data) => calls.budgetSet.push(data),
-    reportBudgetExceeded: (data) => calls.budgetExceeded.push(data),
-  };
-  return { reporter, calls };
-}
-
-describe("Budget telemetry reporter", () => {
-  test("reportBudgetSet is called per-codon in trackCodon with resolved limits", () => {
-    const { reporter, calls } = createMockTelemetry();
-    const c = codon("a");
-    const executionPlan = plan({ codonId: "a", codon: c });
-    const budget = new Budget({
-      config: { maxDollars: 10 },
-      executionPlan,
-      logger: mockLogger,
-      telemetry: reporter,
-    });
-
-    // Not called in constructor
-    expect(calls.budgetSet.length).toBe(0);
-
-    const ct = createMockCostTracker();
-    budget.trackCodon("a" as CodonId, c, ct);
-
-    // Called after trackCodon resolves limits
-    expect(calls.budgetSet.length).toBe(1);
-    expect(calls.budgetSet[0].codonId).toBe("a");
-    expect(calls.budgetSet[0].limits.maxDollars).toBe(10);
-  });
-
-  test("reportBudgetSet includes costSource from resolved limits", () => {
-    const { reporter, calls } = createMockTelemetry();
-    const c = codon("a", { maxDollars: 2.0 });
-    const executionPlan = plan({ codonId: "a", codon: c });
-    const budget = new Budget({
-      config: {},
-      executionPlan,
-      logger: mockLogger,
-      telemetry: reporter,
-    });
-    const ct = createMockCostTracker();
-    budget.trackCodon("a" as CodonId, c, ct);
-
-    expect(calls.budgetSet.length).toBe(1);
-    expect(calls.budgetSet[0].limits.maxDollars).toBe(2.0);
-    expect(calls.budgetSet[0].limits.costSource).toBe("codon cap");
-  });
-
-  test("reportBudgetExceeded is called when codon exceeds budget", () => {
-    const { reporter, calls } = createMockTelemetry();
-    const c = codon("a");
-    const executionPlan = plan({ codonId: "a", codon: c });
-    const budget = new Budget({
-      config: { maxDollars: 1.0 },
-      executionPlan,
-      logger: mockLogger,
-      telemetry: reporter,
-    });
-    const ct = createMockCostTracker();
-    budget.trackCodon("a" as CodonId, c, ct);
-    emitCost(ct, 1.5);
-
-    expect(calls.budgetExceeded.length).toBe(1);
-    expect(calls.budgetExceeded[0].codonId).toBe("a");
-    expect(calls.budgetExceeded[0].info.currency).toBe("cost");
-    expect(calls.budgetExceeded[0].info.limit).toBe(1.0);
-    expect(calls.budgetExceeded[0].info.used).toBe(1.5);
-  });
-
-  test("reportBudgetSet is NOT called when no limits are resolved", () => {
-    const { reporter, calls } = createMockTelemetry();
-    const c = codon("a");
-    const executionPlan = plan({ codonId: "a", codon: c });
-    const budget = new Budget({
-      config: {},
-      executionPlan,
-      logger: mockLogger,
-      telemetry: reporter,
-    });
-    const ct = createMockCostTracker();
-    budget.trackCodon("a" as CodonId, c, ct);
-
-    expect(calls.budgetSet.length).toBe(0);
-  });
-
-  test("no crash when telemetry reporter is not provided", () => {
-    const c = codon("a");
-    const executionPlan = plan({ codonId: "a", codon: c });
-    const budget = new Budget({
-      config: { maxDollars: 1.0 },
-      executionPlan,
-      logger: mockLogger,
-    });
-    const ct = createMockCostTracker();
-    budget.trackCodon("a" as CodonId, c, ct);
-    emitCost(ct, 1.5);
-    expect(budget.isExceeded("a")).toBe(true);
   });
 });

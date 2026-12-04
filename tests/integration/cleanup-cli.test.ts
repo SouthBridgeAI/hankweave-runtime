@@ -40,7 +40,6 @@ test.each(["empty", "latest", "explicit"])(
         {
           env: {
             ...process.env,
-            HANKWEAVE_TELEMETRY: "0",
             HANKWEAVE_RUNTIME_EXECUTION_BASE_DIR: executions,
           },
           stdin: "pipe",

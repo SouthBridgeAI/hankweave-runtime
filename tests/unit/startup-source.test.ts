@@ -253,3 +253,16 @@ describe("startup source policy", () => {
     }
   });
 });
+
+describe("remote hank URLs", () => {
+  it("fetches from a known host only when the URL's host is that host", () => {
+    expect(remoteHank.isRemoteHankUrl("https://github.com/org/repo")).toBe(true);
+    expect(remoteHank.isRemoteHankUrl("https://www.github.com/org/repo")).toBe(true);
+    expect(remoteHank.isRemoteHankUrl("https://gitlab.com/org/repo/tree/main/hank.json")).toBe(
+      true,
+    );
+    expect(remoteHank.isRemoteHankUrl("https://evil.example/github.com/org/repo")).toBe(false);
+    expect(remoteHank.isRemoteHankUrl("https://github.com.evil.example/org/repo")).toBe(false);
+    expect(remoteHank.isRemoteHankUrl("https://evil.example/repo?from=github.com")).toBe(false);
+  });
+});

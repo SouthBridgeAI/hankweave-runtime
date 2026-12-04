@@ -18,7 +18,7 @@ const templates: Record<string, string> = {
     {
       "id": "analyze-haiku",
       "name": "Analyze Project (Haiku)",
-      "model": "anthropic/claude-haiku-4-5",
+      "model": "pi/anthropic/claude-haiku-4-5",
       "continuationMode": "fresh",
       "promptFile": "./prompts/analyze-haiku.md",
       "checkpointedFiles": ["analysis-haiku.md"],
@@ -29,41 +29,41 @@ const templates: Record<string, string> = {
       ]
     },
     {
-      "id": "analyze-gemini",
-      "name": "Analyze Project (Gemini)",
+      "id": "analyze-gemini-flash",
+      "name": "Analyze Project (Gemini 2.5 Flash)",
       "model": "pi/google/gemini-2.5-flash",
       "continuationMode": "fresh",
-      "promptFile": "./prompts/analyze-gemini.md",
-      "checkpointedFiles": ["analysis-gemini.md"],
+      "promptFile": "./prompts/analyze-gemini-flash.md",
+      "checkpointedFiles": ["analysis-gemini-flash.md"],
       "outputFiles": [
         {
-          "copy": ["analysis-gemini.md"]
+          "copy": ["analysis-gemini-flash.md"]
         }
       ]
     },
     {
-      "id": "analyze-pi",
-      "name": "Analyze Project (Pi)",
+      "id": "analyze-haiku-1",
+      "name": "Analyze Project (Haiku 1)",
       "model": "pi/anthropic/claude-haiku-4-5",
       "continuationMode": "fresh",
-      "promptFile": "./prompts/analyze-pi.md",
-      "checkpointedFiles": ["analysis-pi.md"],
+      "promptFile": "./prompts/analyze-haiku-1.md",
+      "checkpointedFiles": ["analysis-haiku-1.md"],
       "outputFiles": [
         {
-          "copy": ["analysis-pi.md"]
+          "copy": ["analysis-haiku-1.md"]
         }
       ]
     },
     {
-      "id": "analyze-gpt",
-      "name": "Analyze Project (GPT)",
+      "id": "analyze-gpt-terra",
+      "name": "Analyze Project (GPT-5.6 Terra)",
       "model": "pi/openai-codex/gpt-5.6-terra",
       "continuationMode": "fresh",
-      "promptFile": "./prompts/analyze-gpt.md",
-      "checkpointedFiles": ["analysis-gpt.md"],
+      "promptFile": "./prompts/analyze-gpt-terra.md",
+      "checkpointedFiles": ["analysis-gpt-terra.md"],
       "outputFiles": [
         {
-          "copy": ["analysis-gpt.md"]
+          "copy": ["analysis-gpt-terra.md"]
         }
       ]
     }
@@ -80,7 +80,7 @@ Your analysis should include:
 
 Please write your analysis to \`<%AGENT_ROOT%>/analysis-haiku.md\` in your agent workspace (the current working directory).`,
 
-  "prompts/analyze-gemini.md": `# Project Analysis (Gemini)
+  "prompts/analyze-gemini-flash.md": `# Project Analysis (Gemini 2.5 Flash)
 
 Please analyze the files in the \`read_only_data_source\` directory located in the current working directory and create a comprehensive analysis report.
 
@@ -90,19 +90,9 @@ Your analysis should include:
 
 1. Very brief overview of the files in that directory
 
-Please write your analysis to \`<%AGENT_ROOT%>/analysis-gemini.md\` in your agent workspace (the current working directory).`,
+Please write your analysis to \`<%AGENT_ROOT%>/analysis-gemini-flash.md\` in your agent workspace (the current working directory).`,
 
-  "prompts/analyze-pi.md": `# Project Analysis (Pi)
-
-Please analyze the files in the \`read_only_data_source\` directory located in the current working directory and create a comprehensive analysis report.
-
-Your analysis should include:
-
-1. Very brief overview of the files in that directory
-
-Please write your analysis to \`<%AGENT_ROOT%>/analysis-pi.md\` in your agent workspace (the current working directory).`,
-
-  "prompts/analyze-gpt.md": `# Project Analysis (GPT)
+  "prompts/analyze-haiku-1.md": `# Project Analysis (Haiku 1)
 
 Please analyze the files in the \`read_only_data_source\` directory located in the current working directory and create a comprehensive analysis report.
 
@@ -110,7 +100,17 @@ Your analysis should include:
 
 1. Very brief overview of the files in that directory
 
-Please write your analysis to \`<%AGENT_ROOT%>/analysis-gpt.md\` in your agent workspace (the current working directory).`,
+Please write your analysis to \`<%AGENT_ROOT%>/analysis-haiku-1.md\` in your agent workspace (the current working directory).`,
+
+  "prompts/analyze-gpt-terra.md": `# Project Analysis (GPT-5.6 Terra)
+
+Please analyze the files in the \`read_only_data_source\` directory located in the current working directory and create a comprehensive analysis report.
+
+Your analysis should include:
+
+1. Very brief overview of the files in that directory
+
+Please write your analysis to \`<%AGENT_ROOT%>/analysis-gpt-terra.md\` in your agent workspace (the current working directory).`,
 
   "README.md": `# Hank
 
@@ -119,29 +119,37 @@ This hank was initialized with \`hankweave init\`.
 ## Structure
 
 - \`hank.json\` — Workflow definition (codons, models, file tracking)
-- \`prompts/\` — Prompt files for each codon (one per model family: Haiku, Gemini, Pi, GPT)
+- \`prompts/\` — Prompt files, one per codon
 - \`data/\` — Sample data files to analyze
 - \`.gitignore\` — Ignore patterns for execution artifacts; also governs what \`rigSetup\` copy trees include (THE one rules file: your rules layer on top of built-in defaults like node_modules/, a \`!negation\` re-admits a default, and path prefixes scope rules into subfolders; nested .gitignore files inside copied trees are rejected at validation; requires git)
 
-## Auth
+## Models and keys
 
-- The \`anthropic/...\`, \`pi/anthropic/...\`, and \`pi/google/...\` codons need \`ANTHROPIC_API_KEY\` (or a Claude Code login) and \`GEMINI_API_KEY\`.
-- The \`pi/openai-codex/gpt-5.6-terra\` codon runs on a **ChatGPT subscription** (no \`OPENAI_API_KEY\`): the OAuth credential is read from Pi's store at \`~/.pi/agent/auth.json\`. Put it there with \`pi login\` (choose "OpenAI (ChatGPT Plus/Pro)"). No subscription? Delete that codon, or switch its model to a keyed spelling like \`openai/gpt-5.5\` with \`OPENAI_API_KEY\` set.
+Every codon runs on hankweave's built-in pi runtime (the \`pi/<provider>/<model>\` spelling), so no other agent CLI needs to be installed or signed in.
+
+- The \`pi/anthropic/claude-haiku-4-5\` codons need \`ANTHROPIC_API_KEY\`, or an Anthropic login in pi's credential store (run \`pi\`, then \`/login\`).
+- The \`pi/google/gemini-2.5-flash\` codon needs \`GEMINI_API_KEY\`.
+- The \`pi/openai-codex/gpt-5.6-terra\` codon runs on a **ChatGPT subscription** (no \`OPENAI_API_KEY\`): the OAuth credential is read from pi's credential store at \`~/.pi/agent/auth.json\`. Put it there with \`pi login\` (choose "OpenAI (ChatGPT Plus/Pro)"). No subscription? Delete that codon, or switch its model to a keyed spelling like \`pi/openai/gpt-5.5\` with \`OPENAI_API_KEY\` set.
+
+Missing a key? Delete the codons that need it, or point them at a provider you have.
 
 ## Customization
 
 Edit \`hank.json\` to customize your workflow:
 - Add more codons to the \`hank\` array
-- Change the \`model\`: always \`<provider>/<model>\` (anthropic/claude-sonnet-5-5, google/gemini-2.5-flash, openai-codex/gpt-5.6-terra, or pi/<provider>/<model> to force Pi)
+- Change the \`model\`: \`pi/<provider>/<model>\` (pi/anthropic/claude-sonnet-5-5, pi/google/gemini-2.5-flash, pi/openai-codex/gpt-5.6-terra); the \`pi/\` prefix names the runner explicitly and may be left off
 - Add \`rigSetup\` to prepare your environment before a codon runs
 - Configure \`checkpointedFiles\` to track files in git checkpoints
 - Use \`overrides\` to suggest runtime settings (model, port, etc.)
 
 ## Running
 
+Check the hank, then run it on the files in \`data/\`:
+
 \`\`\`sh
 cd <this-directory>
-npx hankweave
+npx hankweave --validate hank.json ./data
+npx hankweave hank.json ./data
 \`\`\`
 
 ## Learn More
@@ -241,9 +249,9 @@ export async function initProject(targetDir: string): Promise<void> {
   console.log("Created files:");
   console.log("  - hank.json");
   console.log("  - prompts/analyze-haiku.md");
-  console.log("  - prompts/analyze-gemini.md");
-  console.log("  - prompts/analyze-pi.md");
-  console.log("  - prompts/analyze-gpt.md");
+  console.log("  - prompts/analyze-gemini-flash.md");
+  console.log("  - prompts/analyze-haiku-1.md");
+  console.log("  - prompts/analyze-gpt-terra.md");
   console.log("  - data/sample1.txt");
   console.log("  - data/sample2.txt");
   console.log("  - data/notes.txt");

@@ -281,6 +281,52 @@ describe("CodonFileTracker", () => {
     await tracker.close();
   });
 
+  test("an Edit naming several files (file_paths) emits modified for each watched one", async () => {
+    await fs.promises.writeFile(path.join(tempDir, "a.txt"), "a body");
+    await fs.promises.writeFile(path.join(tempDir, "b.txt"), "b body");
+    await fs.promises.writeFile(path.join(tempDir, "skip.md"), "unwatched");
+
+    const tracker = makeTracker(["*.txt"]);
+    const updates: WatchedFileUpdate[] = [];
+    tracker.on("fileUpdated", (data) => updates.push(data));
+    await tracker.initialize();
+    updates.length = 0;
+
+    tracker.observeToolUse("Edit", { file_paths: ["a.txt", "skip.md", "b.txt"] }, "toolu_hl");
+    await tracker.drain();
+
+    expect(updates.map(({ path: p, action, content }) => ({ p, action, content }))).toEqual([
+      { p: "a.txt", action: "modified", content: "a body" },
+      { p: "b.txt", action: "modified", content: "b body" },
+    ]);
+    await tracker.close();
+  });
+
+  test("a Write observed after it ran (an out-of-process runtime) is still the file's creation", async () => {
+    // omp runs a tool before its call crosses the pipe: the file is already
+    // on disk, holding the Write's body, though the codon never saw it.
+    await fs.promises.writeFile(path.join(tempDir, "existing.txt"), "was here");
+    const tracker = makeTracker(["*.txt"]);
+    const updates: WatchedFileUpdate[] = [];
+    tracker.on("fileUpdated", (data) => updates.push(data));
+    await tracker.initialize();
+    updates.length = 0;
+
+    await fs.promises.writeFile(path.join(tempDir, "late.txt"), "late body");
+    tracker.observeToolUse("Write", { file_path: "late.txt", content: "late body" }, "toolu_l1");
+    tracker.observeToolUse("Write", { file_path: "late.txt", content: "late body" }, "toolu_l2");
+    tracker.observeToolUse("Write", { file_path: "existing.txt", content: "was here" }, "toolu_e");
+    await tracker.drain();
+
+    // Seen once, a rewrite is a modification; a file there at codon start always was.
+    expect(updates.map(({ path: p, action }) => [p, action])).toEqual([
+      ["late.txt", "created"],
+      ["late.txt", "modified"],
+      ["existing.txt", "modified"],
+    ]);
+    await tracker.close();
+  });
+
   test("a Write's emission carries the tool input's body even when the disk still holds the old one", async () => {
     // Attempt-time semantics, pinned: the fingerprint describes what the
     // Write carried, not whatever happens to be on disk at observation time.
@@ -391,13 +437,13 @@ describe("CodonRunner watched-file ownership", () => {
       });
     }
 
-    // run() initializes the tracker before spawning; parseLog() bypasses
+    // run() initializes the tracker before spawning; deliverMessages() bypasses
     // run(), so mirror that lifecycle step explicitly.
     await Promise.all([
       runnerA.internals.fileTracker.initialize(),
       runnerB.internals.fileTracker.initialize(),
     ]);
-    await Promise.all([runnerA.parseLog(), runnerB.parseLog()]);
+    await Promise.all([runnerA.deliverMessages(), runnerB.deliverMessages()]);
 
     expect(updatesA).toEqual(["created-by-tool.txt"]);
     expect(updatesB).toEqual([]);
@@ -422,7 +468,7 @@ describe("CodonRunner watched-file ownership", () => {
       await drainGate;
     };
 
-    handle.internals.processManager.emit("exit", 0, false);
+    handle.internals.processManager.emit("exit", { exitCode: 0, contextExceeded: false });
     await Promise.resolve();
 
     expect(drainStarted).toBe(true);

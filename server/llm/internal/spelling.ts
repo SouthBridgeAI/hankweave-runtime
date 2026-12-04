@@ -66,6 +66,8 @@ function describeHarnesses(
   index: CatalogIndex,
   written: string,
 ): string {
+  // A build without pi, with no omp named to run codons on instead (server/harness/dispatch.ts).
+  if (harnesses.length === 0) return "this hankweave has no codon runtime: set HANKWEAVE_OMP";
   const size = (provider: string) => index.rowsOf(provider).length;
   const closeness = (provider: string) => similarity(written, provider);
   return harnesses

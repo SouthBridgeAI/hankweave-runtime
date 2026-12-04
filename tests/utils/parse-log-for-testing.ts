@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { Models, priceUsage, type UsageTokens } from "../../server/llm/index.js";
-import { logMessageSchema } from "../../server/types/claude-session-schema.js";
+import { logMessageSchema } from "../../server/types/codon-log-schema.js";
 import type { TokenUsage } from "../../server/types/types.js";
 
 /**
@@ -17,7 +17,7 @@ function catalogCost(modelId: string, tokens: UsageTokens): number {
 }
 
 // Local helper for testing log parsing - replaces the removed loadCodonStateFromLog.
-// Shared by claude-log-parser.test.ts and real-claude-logs.test.ts, which used to
+// Shared by codon-log-parser.test.ts and real-codon-logs.test.ts, which used to
 // carry byte-identical inline copies.
 export function parseLogForTesting(logPath: string): {
   sessionId: string | null;

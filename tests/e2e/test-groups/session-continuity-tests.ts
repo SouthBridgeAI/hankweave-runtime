@@ -11,8 +11,8 @@ export function runSessionContinuityTests(testDir: string) {
 
     if (!runFolder) return;
 
-    const codon1Log = path.join(runFolder, "codon-1-claude.log");
-    const codon2Log = path.join(runFolder, "codon-2-claude.log");
+    const codon1Log = path.join(runFolder, "codon-1-codon.log");
+    const codon2Log = path.join(runFolder, "codon-2-codon.log");
 
     if (fs.existsSync(codon1Log) && fs.existsSync(codon2Log)) {
       const codon1Entries = parseJSONL(fs.readFileSync(codon1Log, "utf-8"));

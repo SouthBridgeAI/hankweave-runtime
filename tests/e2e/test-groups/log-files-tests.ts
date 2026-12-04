@@ -10,8 +10,8 @@ export function runLogFilesTests(testDir: string) {
 
   for (const codonId of ["codon-1", "codon-2", "codon-3"]) {
     describe(`${codonId} logs`, () => {
-      // Logs are now in .hankweave/runs/{runId}/codon-{codonId}-claude.log
-      const logPath = path.join(runFolder, `${codonId}-claude.log`);
+      // Logs are now in .hankweave/runs/{runId}/codon-{codonId}-codon.log
+      const logPath = path.join(runFolder, `${codonId}-codon.log`);
 
       test(`log file exists`, () => {
         expect(fs.existsSync(logPath)).toBe(true);

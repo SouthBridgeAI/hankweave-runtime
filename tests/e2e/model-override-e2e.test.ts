@@ -46,12 +46,12 @@ describe("Model Override E2E Test", () => {
       ];
 
       const expectedLogFiles = [
-        "codon-1-claude.log",
-        "codon-a-0-claude.log",
-        "codon-b-0-claude.log",
-        "codon-a-1-claude.log",
-        "codon-b-1-claude.log",
-        "codon-2-claude.log",
+        "codon-1-codon.log",
+        "codon-a-0-codon.log",
+        "codon-b-0-codon.log",
+        "codon-a-1-codon.log",
+        "codon-b-1-codon.log",
+        "codon-2-codon.log",
       ];
 
       let lastTimestamp: string | undefined;

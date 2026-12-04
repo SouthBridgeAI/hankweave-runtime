@@ -62,7 +62,7 @@ export function runCostTrackingTests(testState: TestState, testDir: string) {
 
     // Calculate from logs using result messages
     for (const codonId of ["codon-1", "codon-2", "codon-3"]) {
-      const logPath = path.join(runFolder, `${codonId}-claude.log`); // Corrected path
+      const logPath = path.join(runFolder, `${codonId}-codon.log`); // Corrected path
       if (fs.existsSync(logPath)) {
         const logEntries = readJSONLFile(logPath);
         const resultMessage = logEntries.find(

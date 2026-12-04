@@ -137,8 +137,8 @@ export interface ExecutionSetup {
     bundleHash?: string;
     bundlePath?: string;
     hankweaveVersion: string;
-    /** Last published listening ports for --attach; cleared on orderly shutdown. */
-    runtime?: { port: number; proxyPort?: number };
+    /** Last published listening port for --attach; cleared on orderly shutdown. */
+    runtime?: { port: number };
     environment: {
       invocationMethod: string;
       platform: string;

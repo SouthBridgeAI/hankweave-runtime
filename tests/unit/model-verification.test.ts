@@ -152,7 +152,7 @@ describe("mergeProposals", () => {
   };
   const report = (proposed: ModelReport["proposed"]): ModelReport => ({
     model: "anthropic/claude-haiku-4-5",
-    harness: "claude-agent-sdk",
+    harness: "pi",
     confidence: "registry",
     priceStatus: "known",
     checks: [],
@@ -274,7 +274,7 @@ describe("runVerifyModels", () => {
       d,
     );
     expect(code).toBe(1);
-    expect(lines.join("\n")).toContain("✗ codon (claude-agent-sdk): boom");
+    expect(lines.join("\n")).toContain("✗ codon (pi): boom");
   });
 
   it("reports a model the catalog does not have and exits non-zero", async () => {

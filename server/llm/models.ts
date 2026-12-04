@@ -5,7 +5,6 @@ import {
 } from "../model-catalog-settings.js";
 import { PI_HARNESS, pricingProviderId } from "../provider-ids.js";
 import type { ProbeRecord } from "../provider-probe.js";
-import type { ShimSelfTestResult } from "../types/types.js";
 import { Logger } from "../utils.js";
 import { type BuiltCatalog, familyKey } from "./internal/catalog-build.js";
 import { CatalogIndex, effortVariant } from "./internal/catalog-index.js";
@@ -23,7 +22,6 @@ import { type ParsedSpelling, parseSpelling } from "./internal/spelling.js";
 import { suggestIds } from "./internal/suggestions.js";
 import type {
   HarnessCheckResult,
-  HarnessCheckStep,
   HarnessModelCheck,
   HarnessRow,
   ModelCheck,
@@ -93,7 +91,6 @@ interface Confirmed {
   harness: HarnessModelCheck;
   evidence: string;
   row?: HarnessRow;
-  steps: HarnessCheckStep[];
 }
 
 interface RunContext {
@@ -236,7 +233,6 @@ export class Models {
   private readonly entries = new Map<string, Entry>();
   /** Harness that runs each confirmed key, for the report. */
   private readonly harnessOf = new Map<string, string>();
-  private readonly steps = new Map<string, HarnessCheckStep[]>();
   /** Stage-2 confirmations, kept so stage 3 can run again when the catalog changes. */
   private readonly confirmations = new Map<string, Confirmed>();
   private readonly problemList: string[] = [];
@@ -406,43 +402,6 @@ export class Models {
   /** The journal notice for a codon's model, when a reader should know something about it. */
   notice(codonId: string, model: ModelInfo): string | undefined {
     return modelNoticeForCodon(codonId, model);
-  }
-
-  /**
-   * Per codon model, the harness steps that confirmed it, in the self-test
-   * shape `--validate` and run telemetry report.
-   */
-  harnessReports(): {
-    modelId: string;
-    modelName: string;
-    provider: string;
-    passed: boolean;
-    result: ShimSelfTestResult;
-  }[] {
-    const reports = [];
-    for (const [key, entry] of this.entries) {
-      const steps = this.steps.get(key);
-      const result = this.results.get(key);
-      if (entry.use !== "codon" || !steps || !result?.ok) continue;
-      const harness = this.harnesses.codon.find((h) => h.harness === this.harnessOf.get(key));
-      const info = harness?.info?.() ?? {
-        shim: { name: "unknown", version: "unknown" },
-        agent: { name: "unknown", version: "unknown" },
-      };
-      reports.push({
-        modelId: result.model.modelId,
-        modelName: result.model.name,
-        provider: result.model.providerId,
-        passed: true,
-        result: {
-          shim: info.shim,
-          agent: { ...info.agent, found: true },
-          checks: steps,
-          overall: { passed: true, message: "All checks passed" },
-        },
-      });
-    }
-    return reports;
   }
 
   // === Stages ===
@@ -619,7 +578,6 @@ export class Models {
         parsed,
         harness,
         evidence: "not checked: shadowed by a higher-precedence model setting",
-        steps: [],
       };
     }
     if (!ctx.prerequisites) return this.parseModeStage(entry, parsed, harness);
@@ -653,7 +611,7 @@ export class Models {
     harness: HarnessModelCheck,
   ): Confirmed | undefined {
     const membership = this.parseModeMembership(entry.use, parsed, harness);
-    if (membership) return { entry, parsed, harness, ...membership, steps: [] };
+    if (membership) return { entry, parsed, harness, ...membership };
     this.results.set(entry.key, this.parseModeMiss(parsed, harness));
     return undefined;
   }
@@ -779,7 +737,6 @@ export class Models {
       harness,
       evidence: evidence ?? result.evidence,
       row: result.row,
-      steps: result.steps ?? [],
     };
   }
 
@@ -954,7 +911,6 @@ export class Models {
     };
     this.results.set(entry.key, { ok: true, model });
     this.harnessOf.set(entry.key, harness.harness);
-    if (confirmed.steps.length > 0) this.steps.set(entry.key, confirmed.steps);
     this.confirmations.set(entry.key, confirmed);
   }
 

@@ -1132,8 +1132,8 @@ describe("execution metadata runtime ports", () => {
 
   it("preserves identity when publishing and clearing ports without renewing the lease", () => {
     const leaseTime = fs.statSync(new ExecutionLayout(dir).runtimeLockPath).mtimeMs;
-    updateExecutionRuntimeMetadata(dir, { port: 8080, proxyPort: 8081 });
-    expect(read()).toEqual({ ...identity, runtime: { port: 8080, proxyPort: 8081 } });
+    updateExecutionRuntimeMetadata(dir, { port: 8080 });
+    expect(read()).toEqual({ ...identity, runtime: { port: 8080 } });
     updateExecutionRuntimeMetadata(dir, { port: 9000 });
     expect(read()).toEqual({ ...identity, runtime: { port: 9000 } });
     updateExecutionRuntimeMetadata(dir, undefined);

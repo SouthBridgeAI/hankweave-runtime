@@ -5,7 +5,6 @@ import { type ChildProcess, execSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { CI_DETECTION_ENV_VARS } from "../../server/telemetry/telemetry-config.js";
 import { checkpointFiles } from "../utils/checkpoint-history.js";
 import {
   type CleanupIntegrationResult,
@@ -62,7 +61,6 @@ import { runServerStateTests } from "./test-groups/server-state-tests.js";
 import { runSessionContinuityTests } from "./test-groups/session-continuity-tests.js";
 import { runStateConsistencyTests } from "./test-groups/state-consistency-tests.js";
 import { runStateSnapshotTests } from "./test-groups/state-snapshot-tests.js";
-import { runTelemetryVerificationTests } from "./test-groups/telemetry-verification-tests.js";
 import { runTemplateVariableTests } from "./test-groups/template-variable-tests.js";
 import { runTokenUsageTests } from "./test-groups/token-usage-tests.js";
 import { runToolResultTests } from "./test-groups/tool-result-tests.js";
@@ -149,7 +147,6 @@ interface TestState {
   errorEvents: ErrorEvent[];
   testStartTime: number;
   cleanupResult?: CleanupIntegrationResult;
-  telemetryJsonlPath?: string; // Path to telemetry debug JSONL
   executionPath?: string; // New: track where server is executing
   agentRootPath?: string; // New: track where agent works (inside executionPath)
   dataPath?: string; // New: track where data is accessible
@@ -303,22 +300,6 @@ async function setupAndRunCodons(): Promise<void> {
       npm_config_registry: verdaccioSetup.registry.registryURL,
     };
   }
-
-  // Enable telemetry debug mode so events are written to JSONL for verification.
-  // CI/DO_NOT_TRACK/HANKWEAVE_TELEMETRY must be UNSET, not blanked: the
-  // detectors are existence-based, so `CI: ""` still reads as "in CI" —
-  // which is exactly how these 12 assertions failed on their first GitHub
-  // runner execution while passing on every local machine (same bug class
-  // as the loop-telemetry test, fixed the same way).
-  const telemetryCacheDir = path.join(TEST_RUN_DIR, "telemetry-cache");
-  fs.mkdirSync(telemetryCacheDir, { recursive: true });
-  testState.telemetryJsonlPath = path.join(telemetryCacheDir, "telemetry-debug.jsonl");
-  serverConfig.env = {
-    ...serverConfig.env,
-    HANKWEAVE_TELEMETRY_DEBUG: "1",
-    HANKWEAVE_CACHE_DIR: telemetryCacheDir,
-  };
-  serverConfig.unsetEnv = [...CI_DETECTION_ENV_VARS, "DO_NOT_TRACK", "HANKWEAVE_TELEMETRY"];
 
   // Start server with execution isolation
   testState.serverProcess = startServer(serverConfig);
@@ -1076,10 +1057,6 @@ describe("Hankweave E2E Test", () => {
 
   describe("Sentinel Integration", () => {
     runSentinelIntegrationTests(testState);
-  });
-
-  describe("Telemetry Verification", () => {
-    runTelemetryVerificationTests(testState);
   });
 
   // Cleanup after all tests - Updated for execution isolation

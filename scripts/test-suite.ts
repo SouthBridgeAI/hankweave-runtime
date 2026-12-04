@@ -216,10 +216,9 @@ ${tierRows}
 ${bold("SCRIPTS")}
   bun run test             Free tiers, parallel, + trailing residue cleanup
   bun run test:list        The full plan, all tiers, with estimates and key needs
-  bun run test:all         Everything, marathon included
+  bun run test:all         Everything
   bun run test:live        e2e-live — real models, real spend
   bun run test:heavy       e2e-heavy — provider health, SDK/init contracts
-  bun run test:long        e2e-marathon — context exhaustion at the real 200k boundary
   bun run test:ci          Free tiers with --retries 1 (what CI runs)
 
 ${bold("FLAGS")}
@@ -254,7 +253,6 @@ ${bold("ENVIRONMENT")}
                            get the animated status block; GitHub Actions gets colored
                            lines + ::error annotations; everything else plain text.
   HANKWEAVE_REPLAY_SPEED_MS / _MAX_DELAY_MS   Replay pacing (manifest presets)
-  HANKWEAVE_RUNTIME_LOG_PARSING_INTERVAL      Runner sets 100ms for every suite
 
 ${bold("EXIT CODES")}
   0 all green (missing-credential skips are green)   1 failures, or a limit
@@ -508,23 +506,13 @@ interface SuiteAttempt {
  * satisfied by the bare variable or by its `HANKWEAVE_SENTINEL_` alias (the
  * registry prefers the alias, and `buildSuiteEnv` passes it through for
  * declared keys — a shell that only exports the alias can genuinely run the
- * suite). Mirrors isLegacyClaudeAuthEnabled (server/claude-agent-sdk-manager.ts):
- * with HW_INTERNAL_CLAUDE_LEGACY_AUTH set, the Agent SDK resolves a local
- * Claude Code login (Keychain) itself, so a missing ANTHROPIC_API_KEY is not
- * a reason to skip — Agent-SDK suites run on the subscription login, while
- * tests that need the raw HTTP API (pi, sentinels) keep their own in-test
- * key guards.
+ * suite).
  */
-function missingSuiteEnv(suite: Pick<SuiteSpec, "needsEnv" | "needsRawAnthropicKey">): string[] {
-  const legacy = process.env.HW_INTERNAL_CLAUDE_LEGACY_AUTH;
-  const legacyAuth = !!legacy && !["0", "false", "no", "off"].includes(legacy.trim().toLowerCase());
-  // Suites that hit Anthropic's raw HTTP API (pi provider, sentinels) cannot
-  // run on the subscription login — for them the real key stays required.
-  const exemptAnthropicKey = legacyAuth && !suite.needsRawAnthropicKey;
+function missingSuiteEnv(suite: Pick<SuiteSpec, "needsEnv">): string[] {
   return (suite.needsEnv ?? []).filter((k) => {
     if (process.env[k]?.trim()) return false;
     if (process.env[`HANKWEAVE_SENTINEL_${k}`]?.trim()) return false;
-    return !(k === "ANTHROPIC_API_KEY" && exemptAnthropicKey);
+    return true;
   });
 }
 
@@ -538,32 +526,23 @@ function missingSuiteEnv(suite: Pick<SuiteSpec, "needsEnv" | "needsRawAnthropicK
 // directory in `afterAll` reports $0 no matter what it spent — which is
 // exactly how `replay-e2e` ran live models inside `e2e-offline` unnoticed.
 //
-// One credential does not live in the environment: pi/openai-codex/* models
-// authenticate from pi's store (`$PI_CODING_AGENT_DIR/auth.json`, default
-// `~/.pi/agent/auth.json`), and CI provisions that file in every job. Deleting
-// the CODEX_AUTH_JSON marker from an undeclared suite's env therefore proves
-// nothing on its own — the runtime never reads the marker. So a suite that
-// does not declare it also gets `PI_CODING_AGENT_DIR` pointed at
-// `keylessPiAgentDir`, an empty directory the runner owns: pi finds no
-// credentials there and an undeclared codex codon fails at its self-test.
+// Pi's shared store (`$PI_CODING_AGENT_DIR/auth.json`, default
+// `~/.pi/agent/auth.json`) can hold Codex and Anthropic logins independently.
+// Store access is an explicit grant, separate from provider env keys and
+// suite skip gates such as CODEX_AUTH_JSON. Without usesPiAuthStore, point
+// pi at an empty directory so keyless suites cannot use stored credentials.
+// Granted suites use the original store; no token copies or refresh state
+// are created by the runner.
 // Suites that mock pi set their own `PI_CODING_AGENT_DIR` on the server they
 // spawn; that per-process value wins over this one.
 export function buildSuiteEnv(
-  suite: Pick<SuiteSpec, "needsEnv" | "optionalEnv" | "env">,
+  suite: Pick<SuiteSpec, "needsEnv" | "optionalEnv" | "usesPiAuthStore" | "env">,
   baseEnv: NodeJS.ProcessEnv,
   keylessPiAgentDir: string,
 ): NodeJS.ProcessEnv {
   const declared = new Set([...(suite.needsEnv ?? []), ...(suite.optionalEnv ?? [])]);
   const childEnv: NodeJS.ProcessEnv = {
     ...baseEnv,
-    // Every codon pays `2 × logParsingInterval` of pure sleep at completion
-    // (`handleCodonComplete`, hankweave-runtime.ts) — at the production default
-    // of 1000ms that is 2s per codon, which was ~34s of a 47s plan-gen replay
-    // and the single largest cost in the offline tier. The sleep is redundant
-    // on the exit path (emitExit force-parses the log synchronously first),
-    // but that is a runtime change to make with live verification; polling at
-    // 100ms shrinks the tax to 200ms/codon without touching runtime behavior.
-    HANKWEAVE_RUNTIME_LOG_PARSING_INTERVAL: "100",
     // The model catalog never looks models up online under the runner: every
     // suite resolves models against the bundled data plus its own (empty)
     // catalog cache, <HANKWEAVE_CACHE_DIR>/model-catalog — runSuite gives each
@@ -584,8 +563,8 @@ export function buildSuiteEnv(
     }
   }
   // Applied after `suite.env`, like the key stripping: a suite cannot grant
-  // itself the store through `env` without declaring the marker.
-  if (!declared.has("CODEX_AUTH_JSON")) {
+  // itself the store through `env` without the explicit grant.
+  if (!suite.usesPiAuthStore) {
     childEnv.PI_CODING_AGENT_DIR = keylessPiAgentDir;
   }
   return childEnv;
@@ -672,11 +651,10 @@ async function runSuiteOnce(
   const keylessPiAgentDir = path.join(outDir, "pi-agent-keyless", suite.id);
   fs.mkdirSync(keylessPiAgentDir, { recursive: true });
   const childEnv = buildSuiteEnv(suite, process.env, keylessPiAgentDir);
-  // Telemetry identity lives in ~/.hankweave/telemetry.json by default, and
-  // nearly every server boot read-modify-writes it — ~80 boots per sweep on a
-  // SHARED file, concurrently under the parallel default. Redirect the cache
-  // dir per suite instead of disabling telemetry: suites that TEST telemetry
-  // behavior keep working, and a suite's own env still wins.
+  // The cache dir (~/.hankweave by default) holds state that server boots
+  // write, such as the model-catalog cache — ~80 boots per sweep on SHARED
+  // files, concurrently under the parallel default. Redirect it per suite;
+  // a suite's own env still wins.
   if (!childEnv.HANKWEAVE_CACHE_DIR) {
     childEnv.HANKWEAVE_CACHE_DIR = path.join(outDir, "cache", suite.id);
   }
@@ -985,7 +963,7 @@ function writeTriage(outDir: string, results: SuiteResult[], meta: RunMeta): boo
     md.push("```");
     md.push(
       "_Note: direct `bun test` skips the runner's provider-key enforcement and env " +
-        "(HANKWEAVE_RUNTIME_LOG_PARSING_INTERVAL etc.), and `-t` still pays the whole " +
+        "(replay pacing etc.), and `-t` still pays the whole " +
         "file's beforeAll._",
     );
 
@@ -1773,8 +1751,8 @@ async function main(): Promise<void> {
     // Limits are checked against what this suite is *projected* to add, not just
     // what has already been spent. A reactive check lets one expensive suite
     // blow the whole budget, because the overrun is only noticed once it is
-    // already paid for — and the marathon context-exhaustion suite alone is
-    // ~$1.50 and ~30 minutes. Declared estimates exist precisely so a run can
+    // already paid for — a single frontier-model suite can be dollars and
+    // minutes. Declared estimates exist precisely so a run can
     // decline a suite it cannot afford. In-flight suites' estimates are held
     // in reservedUsd until their spend materializes in state.json.
     if (!limitHit && opts.maxTimeSeconds !== undefined) {

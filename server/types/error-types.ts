@@ -51,16 +51,6 @@ export class OperationError extends HankweaveError {
   }
 }
 
-export class APITimeoutError extends HankweaveError {
-  constructor(codonId: string, context?: Record<string, unknown>) {
-    super("Claude API request timed out", ErrorSeverity.CODON, "API_TIMEOUT_ERROR", {
-      ...context,
-      codonId,
-    });
-    this.name = "APITimeoutError";
-  }
-}
-
 export class ContextExceededError extends HankweaveError {
   constructor(
     message: string,

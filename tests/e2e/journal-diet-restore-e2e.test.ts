@@ -48,7 +48,6 @@ function runCli(args: string[]): Promise<CliResult> {
     const child = spawn("bun", [SERVER_ENTRY, ...args], {
       cwd: TEST_ROOT,
       stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, HANKWEAVE_DISABLE_TELEMETRY: "1" },
     });
     let stdout = "";
     let stderr = "";

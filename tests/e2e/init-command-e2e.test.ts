@@ -133,16 +133,16 @@ function assertGeneratedRun(executionDir: string, agentRootPath: string) {
   const analysisHaikuFile = path.join(agentRootPath, "analysis-haiku.md");
   expect(fs.existsSync(analysisHaikuFile)).toBe(true);
 
-  const analysisGeminiFile = path.join(agentRootPath, "analysis-gemini.md");
+  const analysisGeminiFile = path.join(agentRootPath, "analysis-gemini-flash.md");
   expect(fs.existsSync(analysisGeminiFile)).toBe(true);
 
-  // Pi analysis file (in-process embedded Pi agent, no binary needed)
-  const analysisPiFile = path.join(agentRootPath, "analysis-pi.md");
-  expect(fs.existsSync(analysisPiFile)).toBe(true);
+  // Second Haiku analysis file (the same model, kept as its own codon)
+  const analysisHaiku1File = path.join(agentRootPath, "analysis-haiku-1.md");
+  expect(fs.existsSync(analysisHaiku1File)).toBe(true);
 
   // GPT analysis file (pi/openai-codex — authenticates from pi's
   // credential store, ~/.pi/agent/auth.json)
-  const analysisGptFile = path.join(agentRootPath, "analysis-gpt.md");
+  const analysisGptFile = path.join(agentRootPath, "analysis-gpt-terra.md");
   expect(fs.existsSync(analysisGptFile)).toBe(true);
 
   // Verify analysis files have content
@@ -153,56 +153,29 @@ function assertGeneratedRun(executionDir: string, agentRootPath: string) {
   expect(analysisGeminiContent.length).toBeGreaterThan(0);
 
   // Verify pi analysis file has content
-  const analysisPiContent = fs.readFileSync(analysisPiFile, "utf-8");
+  const analysisPiContent = fs.readFileSync(analysisHaiku1File, "utf-8");
   expect(analysisPiContent.length).toBeGreaterThan(0);
 
   // Verify gpt analysis file has content
   const analysisGptContent = fs.readFileSync(analysisGptFile, "utf-8");
   expect(analysisGptContent.length).toBeGreaterThan(0);
 
-  // Verify the in-process Pi agent persisted its session transcripts.
-  // Only when a codon actually ran on Pi: HANKWEAVE_RUNTIME_MODEL
-  // overrides EVERY codon's model (scripts/verify-models.ts --codon uses it
-  // for new-model smoke runs), and an anthropic/ override routes all
-  // codons — including analyze-pi — through the Claude SDK, so no Pi
-  // session ever exists.
-  const runtimeModelOverride = process.env.HANKWEAVE_RUNTIME_MODEL ?? "";
-  const allCodonsOnClaudeSdk = runtimeModelOverride.toLowerCase().startsWith("anthropic/");
-  if (!allCodonsOnClaudeSdk) {
-    const piSessionsDir = path.join(executionDir, ".hankweave/logs/pi-sessions");
-    expect(fs.existsSync(piSessionsDir)).toBe(true);
+  // Verify the in-process Pi agent persisted its session transcripts. Every
+  // codon — haiku included — runs on the embedded pi runtime, so this holds
+  // regardless of a HANKWEAVE_RUNTIME_MODEL override. The removed Claude Agent
+  // SDK's `claude-sessions/` store must NOT appear: a transcript there would
+  // mean a codon ran on a runtime this version no longer has.
+  const piSessionsDir = path.join(executionDir, ".hankweave/logs/pi-sessions");
+  expect(fs.existsSync(piSessionsDir)).toBe(true);
 
-    const piSessionFiles = fs.readdirSync(piSessionsDir).filter((file) => file.endsWith(".jsonl"));
-    expect(piSessionFiles.length).toBeGreaterThan(0);
+  const piSessionFiles = fs.readdirSync(piSessionsDir).filter((file) => file.endsWith(".jsonl"));
+  expect(piSessionFiles.length).toBeGreaterThan(0);
 
-    // Verify at least one session transcript has content (agent events)
-    const sessionPath = path.join(piSessionsDir, piSessionFiles[0]);
-    const sessionContent = fs.readFileSync(sessionPath, "utf-8");
-    expect(sessionContent.split("\n").filter((line) => line.trim()).length).toBeGreaterThan(0);
-  }
-
-  // Verify the Claude SDK path persisted its session transcripts into
-  // the execution dir (FileSessionStore mirror — parity with the Pi
-  // block above). Guarded symmetrically: a non-Anthropic
-  // HANKWEAVE_RUNTIME_MODEL override routes every codon (including
-  // analyze-haiku) through Pi, so no Claude session exists then.
-  const someCodonOnClaudeSdk = runtimeModelOverride === "" || allCodonsOnClaudeSdk;
-  if (someCodonOnClaudeSdk) {
-    const claudeSessionsDir = path.join(executionDir, ".hankweave/logs/claude-sessions");
-    expect(fs.existsSync(claudeSessionsDir)).toBe(true);
-
-    const claudeSessionFiles = fs
-      .readdirSync(claudeSessionsDir)
-      .filter((file) => file.endsWith(".jsonl"));
-    expect(claudeSessionFiles.length).toBeGreaterThan(0);
-
-    // Verify at least one mirrored transcript has content
-    const claudeSessionPath = path.join(claudeSessionsDir, claudeSessionFiles[0]);
-    const claudeSessionContent = fs.readFileSync(claudeSessionPath, "utf-8");
-    expect(claudeSessionContent.split("\n").filter((line) => line.trim()).length).toBeGreaterThan(
-      0,
-    );
-  }
+  // Verify at least one session transcript has content (agent events)
+  const sessionPath = path.join(piSessionsDir, piSessionFiles[0]);
+  const sessionContent = fs.readFileSync(sessionPath, "utf-8");
+  expect(sessionContent.split("\n").filter((line) => line.trim()).length).toBeGreaterThan(0);
+  expect(fs.existsSync(path.join(executionDir, ".hankweave/logs/claude-sessions"))).toBe(false);
 
   // Verify execution metadata contains environment info
   const executionMetaPath = path.join(executionDir, ".hankweave/execution-meta.json");
@@ -350,9 +323,9 @@ describe("init command e2e", () => {
       // Verify files were created
       expect(fs.existsSync(path.join(INIT_TEST_DIR, "hank.json"))).toBe(true);
       expect(fs.existsSync(path.join(INIT_TEST_DIR, "prompts/analyze-haiku.md"))).toBe(true);
-      expect(fs.existsSync(path.join(INIT_TEST_DIR, "prompts/analyze-gemini.md"))).toBe(true);
-      expect(fs.existsSync(path.join(INIT_TEST_DIR, "prompts/analyze-pi.md"))).toBe(true);
-      expect(fs.existsSync(path.join(INIT_TEST_DIR, "prompts/analyze-gpt.md"))).toBe(true);
+      expect(fs.existsSync(path.join(INIT_TEST_DIR, "prompts/analyze-gemini-flash.md"))).toBe(true);
+      expect(fs.existsSync(path.join(INIT_TEST_DIR, "prompts/analyze-haiku-1.md"))).toBe(true);
+      expect(fs.existsSync(path.join(INIT_TEST_DIR, "prompts/analyze-gpt-terra.md"))).toBe(true);
       expect(fs.existsSync(path.join(INIT_TEST_DIR, "README.md"))).toBe(true);
       expect(fs.existsSync(path.join(INIT_TEST_DIR, "data/sample1.txt"))).toBe(true);
       expect(fs.existsSync(path.join(INIT_TEST_DIR, "data/sample2.txt"))).toBe(true);
@@ -367,12 +340,19 @@ describe("init command e2e", () => {
       expect(Array.isArray(hankConfig.hank)).toBe(true);
       expect(hankConfig.hank.length).toBe(4);
 
-      // Verify first codon (haiku via the Claude SDK) has required fields
+      // Every generated codon runs on the built-in pi runtime, so a fresh
+      // machine needs provider keys, not an installed or signed-in agent CLI.
+      for (const codon of hankConfig.hank) {
+        expect(codon.model.startsWith("pi/")).toBe(true);
+      }
+
+      // Verify first codon (haiku via the embedded Pi agent) has required fields
       const firstCodon = hankConfig.hank[0];
       expect(firstCodon).toHaveProperty("id");
       expect(firstCodon).toHaveProperty("name");
       expect(firstCodon).toHaveProperty("model");
       expect(firstCodon).toHaveProperty("continuationMode");
+      expect(firstCodon.model).toBe("pi/anthropic/claude-haiku-4-5");
 
       // Verify second codon (gemini via the embedded Pi agent) has required fields
       const secondCodon = hankConfig.hank[1];
@@ -382,7 +362,7 @@ describe("init command e2e", () => {
       expect(secondCodon).toHaveProperty("continuationMode");
       expect(secondCodon.model).toBe("pi/google/gemini-2.5-flash");
 
-      // Verify third codon (explicit pi passthrough) has required fields
+      // Verify third codon (haiku again, on the embedded Pi agent) has required fields
       const thirdCodon = hankConfig.hank[2];
       expect(thirdCodon).toHaveProperty("id");
       expect(thirdCodon).toHaveProperty("name");

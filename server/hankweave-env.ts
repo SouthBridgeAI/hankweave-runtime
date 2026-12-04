@@ -5,12 +5,13 @@
  * instruction for the environment codon agents run in: `HANKWEAVE_FOO=bar`
  * sets `FOO=bar` there, and the literal value "unset" removes `FOO`.
  * `HANKWEAVE_RUNTIME_*` (server config), `HANKWEAVE_SENTINEL_*` (sentinel
- * API keys) and `HANKWEAVE_MODEL_CATALOG_DIR` belong to the server and are
+ * API keys), `HANKWEAVE_MODEL_CATALOG_DIR` and `HANKWEAVE_OMP` (the omp codons
+ * run on, server/harness/omp) belong to the server and are
  * never passed through.
  *
  * Every consumer reads the overlay through {@link hankweaveEnvEntries} so the
- * prefix rules live in one place: the shim, pi and Claude Agent SDK process
- * managers, the `--validate` report, and the startup strip in index.ts.
+ * prefix rules live in one place: the pi process manager, the `--validate`
+ * report, and the startup strip in index.ts.
  */
 
 const HANKWEAVE_ENV_PREFIX = "HANKWEAVE_";
@@ -19,7 +20,10 @@ const HANKWEAVE_ENV_PREFIX = "HANKWEAVE_";
 const SERVER_OWNED_PREFIXES = ["HANKWEAVE_RUNTIME_", "HANKWEAVE_SENTINEL_"] as const;
 
 /** Server settings directly under the prefix; never part of the overlay. */
-const SERVER_OWNED_NAMES: ReadonlySet<string> = new Set(["HANKWEAVE_MODEL_CATALOG_DIR"]);
+const SERVER_OWNED_NAMES: ReadonlySet<string> = new Set([
+  "HANKWEAVE_MODEL_CATALOG_DIR",
+  "HANKWEAVE_OMP",
+]);
 
 /** The value that marks a variable for removal from the agent environment. */
 export const HANKWEAVE_ENV_UNSET = "unset";

@@ -13,29 +13,34 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { ModelRuntime, SessionManager } from "@earendil-works/pi-coding-agent";
-import { ClaudeLogParser } from "../../server/claude-log-parser.js";
-import { createPiModelRuntime } from "../../server/pi-model-catalog.js";
 import {
   applyEnvOverlay,
   buildEnvOverlay,
-  checkPiModel,
-  configureModelRuntime,
-  PiSdkManager,
-  resolveProviderApiKey,
-} from "../../server/pi-sdk-manager.js";
-import type { ResultMessage } from "../../server/types/claude-session-schema.js";
+  getConfiguredEnvValue,
+  PROVIDER_CREDENTIALS,
+} from "../../server/harness/environment.js";
+import { configureModelRuntime } from "../../server/harness/pi/auth.js";
+import { createPiModelRuntime } from "../../server/harness/pi/model-catalog.js";
+import { checkPiModel, PiSdkManager } from "../../server/harness/pi/sdk-manager.js";
+import type { ResultMessage } from "../../server/types/codon-log-schema.js";
 import { Logger } from "../../server/utils.js";
 import { createTestCodon } from "../utils/test-codon-factory.js";
 
 // Every describe below except the two env-focused ones runs against a real
-// tempDir + Logger and must stop its ClaudeLogParser before the dir is
-// removed; that setup/teardown was byte-identical across the merged files, so
-// it lives here at file scope. mkdtempSync guarantees per-test uniqueness —
+// tempDir + Logger and must dispose its manager (closing the recording) before
+// the dir is removed; that setup/teardown was byte-identical across the merged
+// files, so it lives here at file scope. mkdtempSync guarantees per-test uniqueness —
 // the old Date.now()-suffixed names under tests/test-area collided when two
 // tests started within the same millisecond.
 let tempDir: string;
 let logger: Logger;
-let logParser: ClaudeLogParser | undefined;
+const managers: PiSdkManager[] = [];
+
+/** Register a manager for teardown. */
+function track<T extends PiSdkManager>(manager: T): T {
+  managers.push(manager);
+  return manager;
+}
 
 beforeEach(() => {
   tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-sdk-manager-test-"));
@@ -43,17 +48,14 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  logParser?.stop();
-  // Each test owns at most one parser; drop the reference so a later test's
-  // teardown can't re-stop a parser left over from a different describe.
-  logParser = undefined;
+  for (const m of managers.splice(0)) await m.dispose();
   // maxRetries guards Windows EBUSY/EPERM when a failed test leaves the
   // manager's log WriteStream open on a file inside tempDir.
   await fs.promises.rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 });
 
 // Test doubles for reaching into PiSdkManager internals, matching the access
-// pattern used by codon-runner-transient-crash-retry.test.ts. Declared once:
+// pattern used by tests/utils/codon-runner-test-harness.ts. Declared once:
 // ManagerInternals is the union of the private members the describes below
 // reach for — the in-band/watchdog prompt plumbing plus the resume lookup's
 // makeSessionManager. Each cast uses only the members it needs.
@@ -83,16 +85,11 @@ type FakeSession = {
 type ManagerInternals = {
   session: FakeSession;
   sessionId: string;
-  logStream: fs.WriteStream;
+  openLog: (append?: boolean) => void;
   startedAt: number;
   killed: boolean;
   subscribe: (session: FakeSession, model: string) => void;
-  runPrompt: (
-    session: FakeSession,
-    prompt: string,
-    model: string,
-    idleTimeoutSec?: number,
-  ) => Promise<void>;
+  runPrompt: (session: FakeSession, prompt: string, idleTimeoutSec?: number) => Promise<void>;
   makeSessionManager: (
     cwd: string,
     resumeId: string | null,
@@ -185,31 +182,33 @@ describe("PiSdkManager env overlay", () => {
 });
 
 /**
- * resolveProviderApiKey is the single source of truth for accepted key
- * spellings — the welcome wizard's detection AND credit validation both use
- * it, so a setup can't be reported ready and then fail validation with a
- * different (missing) key. Google standardized on GEMINI_API_KEY (pi's native
+ * PROVIDER_CREDENTIALS is the single source of truth for the env vars that
+ * count as a provider's API key: the pi runtime is handed exactly the key this
+ * table resolves. Google standardized on GEMINI_API_KEY (pi's native
  * variable); the legacy GOOGLE_API_KEY alias was removed.
  */
-describe("resolveProviderApiKey", () => {
+describe("provider API key env vars", () => {
+  const keyFor = (provider: string, env: NodeJS.ProcessEnv) =>
+    getConfiguredEnvValue(PROVIDER_CREDENTIALS[provider].envVars, env);
+
   test("google resolves pi's native GEMINI_API_KEY", () => {
-    const env = { GEMINI_API_KEY: "gemini-key" };
-    expect(resolveProviderApiKey("google", env)).toBe("gemini-key");
+    expect(keyFor("google", { GEMINI_API_KEY: "gemini-key" })).toBe("gemini-key");
   });
 
   test("the removed GOOGLE_API_KEY alias is not accepted", () => {
-    const env = { GOOGLE_API_KEY: "google-key" };
-    expect(resolveProviderApiKey("google", env)).toBeUndefined();
+    expect(keyFor("google", { GOOGLE_API_KEY: "google-key" })).toBeUndefined();
   });
 
   test("blank values are ignored", () => {
-    const env = { GEMINI_API_KEY: "  " };
-    expect(resolveProviderApiKey("google", env)).toBeUndefined();
+    expect(keyFor("google", { GEMINI_API_KEY: "  " })).toBeUndefined();
   });
 
-  test("unknown provider and missing keys resolve to undefined", () => {
-    expect(resolveProviderApiKey("not-a-provider", {})).toBeUndefined();
-    expect(resolveProviderApiKey("google", {})).toBeUndefined();
+  test("missing keys resolve to undefined", () => {
+    expect(keyFor("google", {})).toBeUndefined();
+  });
+
+  test("Anthropic bearer tokens are not API keys", () => {
+    expect(keyFor("anthropic", { ANTHROPIC_AUTH_TOKEN: "gateway-token" })).toBeUndefined();
   });
 });
 
@@ -242,12 +241,7 @@ describe("PiSdkManager in-band failure handling", () => {
     usage?: NonNullable<PiEvent["message"]>["usage"];
   }): Promise<{ exitCode: number; result: ResultMessage }> {
     const logPath = path.join(tempDir, `log-${args.stopReason}.jsonl`);
-    logParser = new ClaudeLogParser({
-      logPath,
-      codonId: "pi-inband-test",
-      parsingInterval: 100,
-    });
-    const manager = new PiSdkManager(tempDir, tempDir, logger, logParser);
+    const manager = track(new PiSdkManager(tempDir, tempDir, logger, logPath));
     const m = manager as unknown as ManagerInternals;
 
     let subscriber: ((event: PiEvent) => void) | undefined;
@@ -276,17 +270,17 @@ describe("PiSdkManager in-band failure handling", () => {
     m.session = fakeSession;
     m.sessionId = fakeSession.sessionId;
     m.startedAt = Date.now();
-    m.logStream = fs.createWriteStream(logPath);
+    m.openLog();
     m.subscribe(fakeSession, "anthropic/fake-model");
 
     const exitCodes: number[] = [];
-    manager.on("exit", (code: number) => exitCodes.push(code));
+    manager.on("exit", ({ exitCode }) => exitCodes.push(exitCode));
 
-    await m.runPrompt(fakeSession, "do the thing", "anthropic/fake-model");
+    await m.runPrompt(fakeSession, "do the thing");
 
     // Read the log IMMEDIATELY — no settling delay. runPrompt must flush the
-    // result line before emitExit(), because emitExit synchronously re-parses
-    // the log (extension decisions and failure classification depend on it).
+    // result line and deliver it before emitExit() (extension decisions and
+    // failure classification depend on it).
     // Stream writes are ordered, so the flushed result implies earlier lines
     // (assistant messages) are on disk too.
     const lines = fs
@@ -300,6 +294,29 @@ describe("PiSdkManager in-band failure handling", () => {
     expect(result).toBeDefined();
     return { exitCode: exitCodes[0], result };
   }
+
+  test("an overflow rejection is stamped context_overflow by pi's own detector", async () => {
+    // Live wording from the Codex Responses API (2026-10-08). The harness does
+    // not match text itself: it asks pi's isContextOverflow and stamps the
+    // result, so every provider wording pi knows is covered at once.
+    const { exitCode, result } = await runFakeSession({
+      stopReason: "error",
+      errorMessage:
+        "Codex error: Your input exceeds the context window of this model. Please adjust your input and try again.",
+    });
+    expect(exitCode).toBe(1);
+    expect(result.is_error).toBe(true);
+    expect(result.context_overflow).toBe(true);
+  });
+
+  test("a non-overflow failure carries no context_overflow stamp", async () => {
+    const { result } = await runFakeSession({
+      stopReason: "error",
+      errorMessage: "429 rate limit exceeded, retries exhausted",
+    });
+    expect(result.is_error).toBe(true);
+    expect(result.context_overflow).toBeUndefined();
+  });
 
   test("stopReason 'error' emits error result with pi's errorMessage and exit 1", async () => {
     const { exitCode, result } = await runFakeSession({
@@ -362,7 +379,7 @@ describe("PiSdkManager in-band failure handling", () => {
 
     // CostTracker.handleResultUsage() discards the whole result — including
     // total_cost_usd — when usage is absent, so for passthrough models missing
-    // from the pricing registry a usage-less result zeroes budgets/telemetry.
+    // from the pricing registry a usage-less result zeroes budgets and cost records.
     expect(result.total_cost_usd).toBeCloseTo(0.0123);
     expect(result.usage).toBeDefined();
     expect(result.usage?.input_tokens).toBe(100);
@@ -407,12 +424,9 @@ describe("PiSdkManager resume session lookup", () => {
   beforeEach(async () => {
     sessionDir = path.join(tempDir, ".hankweave/logs/pi-sessions");
     await fs.promises.mkdir(sessionDir, { recursive: true });
-    logParser = new ClaudeLogParser({
-      logPath: path.join(tempDir, "unused.jsonl"),
-      codonId: "pi-resume-test",
-      parsingInterval: 100,
-    });
-    manager = new PiSdkManager(tempDir, tempDir, logger, logParser) as unknown as ManagerInternals;
+    manager = track(
+      new PiSdkManager(tempDir, tempDir, logger, path.join(tempDir, "unused.jsonl")),
+    ) as unknown as ManagerInternals;
   });
 
   /**
@@ -443,7 +457,7 @@ describe("PiSdkManager resume session lookup", () => {
   test("missing resume session throws instead of starting fresh", async () => {
     await expect(
       manager.makeSessionManager(tempDir, "0198c000-dead-7000-beef-000000000000", sessionDir),
-    ).rejects.toThrow(/Pi session not found/);
+    ).rejects.toThrow(/Agent session not found/);
   });
 
   test("resume session in the current session dir is opened", async () => {
@@ -515,6 +529,168 @@ describe("configureModelRuntime runtime key injection", () => {
     // Identical values are left to pi's own env-vs-credential-store
     // precedence — no runtime overlay is installed.
     expect(runtime.getProviderAuthStatus("groq").source).not.toBe("runtime");
+  });
+});
+
+describe("configureModelRuntime Anthropic auth", () => {
+  const keys = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_OAUTH_TOKEN",
+    "ANTHROPIC_AUTH_TOKEN",
+    "HANKWEAVE_ANTHROPIC_AUTH_TOKEN",
+  ];
+  const saved: Record<string, string | undefined> = {};
+
+  beforeEach(() => {
+    for (const key of keys) {
+      saved[key] = process.env[key];
+      delete process.env[key];
+    }
+  });
+
+  afterEach(() => {
+    for (const key of keys) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  });
+
+  async function makeRuntime(env: NodeJS.ProcessEnv, storedOAuth = false) {
+    const authPath = path.join(tempDir, "auth.json");
+    if (storedOAuth) {
+      fs.writeFileSync(
+        authPath,
+        JSON.stringify({
+          anthropic: {
+            type: "oauth",
+            access: "sk-ant-oat-stored-test",
+            refresh: "unused-test-refresh",
+            expires: Date.now() + 3_600_000,
+          },
+        }),
+      );
+    }
+    return configureModelRuntime(
+      env,
+      await ModelRuntime.create({ authPath, modelsPath: null, allowModelNetwork: false }),
+    );
+  }
+
+  // Exercise pi's actual client/header construction without making an API call.
+  async function requestHeaders(runtime: ModelRuntime) {
+    let headers: Headers | undefined;
+    const model = runtime.getModel("anthropic", "claude-sonnet-4-6");
+    if (!model) throw new Error("Missing test model");
+    await runtime.completeSimple(
+      model,
+      { messages: [{ role: "user", content: "test", timestamp: Date.now() }] },
+      {
+        maxTokens: 1,
+        fetch: (async (_url, init) => {
+          headers = new Headers(init?.headers);
+          return new Response(
+            JSON.stringify({
+              type: "error",
+              error: { type: "invalid_request_error", message: "test" },
+            }),
+            { status: 400, headers: { "content-type": "application/json" } },
+          );
+        }) as typeof fetch,
+      },
+    );
+    if (!headers) throw new Error("Expected a request");
+    return headers;
+  }
+
+  test.each(["ambient", "passthrough", "codon"])(
+    "%s bearer token reaches preflight and the request as Authorization",
+    async (source) => {
+      if (source === "ambient") process.env.ANTHROPIC_AUTH_TOKEN = "gateway-token";
+      if (source === "passthrough") process.env.HANKWEAVE_ANTHROPIC_AUTH_TOKEN = "gateway-token";
+      const env = applyEnvOverlay(
+        process.env,
+        buildEnvOverlay(source === "codon" ? { ANTHROPIC_AUTH_TOKEN: "gateway-token" } : undefined),
+      );
+      const runtime = await makeRuntime(env);
+      expect((await runtime.checkAuth("anthropic"))?.source).toBe("ANTHROPIC_AUTH_TOKEN");
+      const headers = await requestHeaders(runtime);
+      expect(headers.get("authorization")).toBe("Bearer gateway-token");
+      expect(headers.has("x-api-key")).toBe(false);
+    },
+  );
+
+  test("a bearer env token does not replace stored OAuth", async () => {
+    const runtime = await makeRuntime({ ANTHROPIC_AUTH_TOKEN: "gateway-token" }, true);
+    expect((await runtime.checkAuth("anthropic"))?.type).toBe("oauth");
+    const headers = await requestHeaders(runtime);
+    expect(headers.get("authorization")).toBe("Bearer sk-ant-oat-stored-test");
+    expect(headers.has("x-api-key")).toBe(false);
+  });
+
+  test.each([
+    ["ANTHROPIC_API_KEY", "sk-ant-api-test", "x-api-key", "sk-ant-api-test"],
+    ["ANTHROPIC_OAUTH_TOKEN", "sk-ant-oat-test", "authorization", "Bearer sk-ant-oat-test"],
+    ["ANTHROPIC_API_KEY", "sk-ant-oat-test", "authorization", "Bearer sk-ant-oat-test"],
+  ])("%s retains header handling for %s", async (name, value, header, expected) => {
+    const runtime = await makeRuntime({ [name]: value });
+    expect(await runtime.checkAuth("anthropic")).toBeDefined();
+    const headers = await requestHeaders(runtime);
+    expect(headers.get(header)).toBe(expected);
+    expect(headers.has(header === "authorization" ? "x-api-key" : "authorization")).toBe(false);
+  });
+
+  test("explicit unset does not fall back to the ambient bearer token", async () => {
+    process.env.ANTHROPIC_AUTH_TOKEN = "ambient-token";
+    process.env.HANKWEAVE_ANTHROPIC_AUTH_TOKEN = "unset";
+    const runtime = await makeRuntime(applyEnvOverlay(process.env, buildEnvOverlay()));
+    expect(await runtime.checkAuth("anthropic")).toBeUndefined();
+    expect(await runtime.getAuth("anthropic")).toBeUndefined();
+    expect(process.env.ANTHROPIC_AUTH_TOKEN).toBe("ambient-token");
+  });
+
+  test("runtimes retain independent snapshots of the effective env", async () => {
+    const env = { ANTHROPIC_AUTH_TOKEN: "first-token" };
+    const first = await makeRuntime(env);
+    env.ANTHROPIC_AUTH_TOKEN = "second-token";
+    const second = await makeRuntime(env);
+    const headers = await Promise.all([requestHeaders(first), requestHeaders(second)]);
+    expect(headers.map((value) => value.get("authorization"))).toEqual([
+      "Bearer first-token",
+      "Bearer second-token",
+    ]);
+    expect(process.env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
+  });
+
+  test("models.json gateway configuration survives native auth wrapping and refresh", async () => {
+    const modelsPath = path.join(tempDir, "models.json");
+    fs.writeFileSync(
+      modelsPath,
+      JSON.stringify({
+        providers: {
+          anthropic: {
+            baseUrl: "https://gateway.example.test",
+            headers: { "x-gateway": "configured" },
+          },
+        },
+      }),
+    );
+    const runtime = await configureModelRuntime(
+      { ANTHROPIC_AUTH_TOKEN: "gateway-token" },
+      await ModelRuntime.create({
+        authPath: path.join(tempDir, "auth.json"),
+        modelsPath,
+        allowModelNetwork: false,
+      }),
+    );
+    await runtime.refresh({ allowNetwork: false });
+    expect((await runtime.checkAuth("anthropic"))?.source).toBe("ANTHROPIC_AUTH_TOKEN");
+    expect(runtime.getModel("anthropic", "claude-sonnet-4-6")?.baseUrl).toBe(
+      "https://gateway.example.test",
+    );
+    const headers = await requestHeaders(runtime);
+    expect(headers.get("authorization")).toBe("Bearer gateway-token");
+    expect(headers.get("x-gateway")).toBe("configured");
+    expect(headers.has("x-api-key")).toBe(false);
   });
 });
 
@@ -665,12 +841,7 @@ describe("PiSdkManager runSelfTest credential and catalog checks", () => {
   });
 
   function makeManager(): PiSdkManager {
-    logParser = new ClaudeLogParser({
-      logPath: path.join(tempDir, "self-test.jsonl"),
-      codonId: "pi-self-test",
-      parsingInterval: 100,
-    });
-    return new PiSdkManager(tempDir, tempDir, logger, logParser);
+    return track(new PiSdkManager(tempDir, tempDir, logger, path.join(tempDir, "self-test.jsonl")));
   }
 
   const check = (result: { checks: { name: string }[] }, name: string) =>
@@ -746,6 +917,17 @@ describe("PiSdkManager runSelfTest credential and catalog checks", () => {
     const catalog = check(result, "model_catalog");
     expect(catalog?.passed).toBe(true);
     expect(catalog?.message).toContain("deepseek/deepseek-flash");
+  }, 20000);
+
+  test("self-test trims surrounding whitespace from a qualified target", async () => {
+    process.env.DEEPSEEK_API_KEY = "test-deepseek-key";
+
+    const result = await makeManager().runSelfTest(" \tdeepseek/deepseek-flash \n");
+
+    expect(result.overall.passed).toBe(true);
+    expect(check(result, "model_catalog")?.message).toBe(
+      "Model 'deepseek/deepseek-flash' found in pi's catalog",
+    );
   }, 20000);
 
   test("model_catalog fails for a model pi cannot serve", async () => {
@@ -835,14 +1017,38 @@ describe("PiSdkManager setup failure routing", () => {
     }
   });
 
+  test("kill waits for a pending setup failure before resolving", async () => {
+    const logPath = path.join(tempDir, "killed-setup-failure.jsonl");
+    const manager = track(new PiSdkManager(tempDir, tempDir, logger, logPath));
+    const codon = createTestCodon({
+      id: "killed-setup-failure",
+      name: "Killed setup failure",
+      model: "pi/openai/gpt-5.2",
+      continuationMode: "fresh",
+      promptText: "irrelevant",
+    });
+    const events: string[] = [];
+    manager.on("message", (message) => events.push(message.type));
+    manager.on("exit", ({ exitCode }) => events.push(`exit:${exitCode}`));
+
+    await manager.spawn(codon, null, { prompt: "irrelevant", systemPrompt: null });
+    // spawn has returned, but the deferred failure has no session to abort.
+    expect(events).toEqual([]);
+    await manager.kill();
+    events.push("kill resolved");
+
+    expect(events).toEqual(["result", "exit:1", "kill resolved"]);
+    const result = JSON.parse(fs.readFileSync(logPath, "utf8").trim()) as ResultMessage;
+    expect(result.is_error).toBe(true);
+    expect(String(result.result)).toContain("No credentials for provider 'openai'");
+
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(events).toEqual(["result", "exit:1", "kill resolved"]);
+  }, 15000);
+
   test("missing API key resolves spawn() and fails via error result + exit 1", async () => {
     const logPath = path.join(tempDir, "setup-failure.jsonl");
-    logParser = new ClaudeLogParser({
-      logPath,
-      codonId: "pi-setup-failure-test",
-      parsingInterval: 100,
-    });
-    const manager = new PiSdkManager(tempDir, tempDir, logger, logParser);
+    const manager = track(new PiSdkManager(tempDir, tempDir, logger, logPath));
 
     const codon = createTestCodon({
       id: "setup-failure",
@@ -853,13 +1059,16 @@ describe("PiSdkManager setup failure routing", () => {
     });
 
     const exitPromise = new Promise<number>((resolve) => {
-      manager.on("exit", (code: number) => resolve(code));
+      manager.on("exit", ({ exitCode }) => resolve(exitCode));
     });
     const errors: Error[] = [];
     manager.on("error", (error: Error) => errors.push(error));
 
     // The setup failure must NOT throw out of spawn().
-    const actualLogPath = await manager.spawn(codon, null, { logPath });
+    const actualLogPath = await manager.spawn(codon, null, {
+      prompt: "irrelevant",
+      systemPrompt: null,
+    });
     expect(actualLogPath).toBe(logPath);
 
     const exitCode = await exitPromise;
@@ -867,16 +1076,16 @@ describe("PiSdkManager setup failure routing", () => {
     // Routed through the exit path — never the fatal "error" event.
     expect(errors).toHaveLength(0);
     expect(manager.isRunning()).toBe(false);
-    // No session was created, so establishment must read false (a crash
-    // before establishment classifies as a local, non-retriable failure —
-    // correct for a missing credential).
-    expect(manager.getSessionEstablished()).toBe(false);
 
     const lines = fs
       .readFileSync(logPath, "utf8")
       .split("\n")
       .filter((line) => line.trim())
       .map((line) => JSON.parse(line));
+    // No session was created, so no system record precedes the error result;
+    // the runner reads that absence as a local, non-retriable failure —
+    // correct for a missing credential.
+    expect(lines.some((msg) => msg.type === "system")).toBe(false);
     const result = lines.find((msg) => msg.type === "result") as ResultMessage;
     expect(result).toBeDefined();
     expect(result.is_error).toBe(true);
@@ -967,8 +1176,7 @@ describe("PiSdkManager spawn-time re-adoption", () => {
   }
 
   function makeManager(logPath: string): PiSdkManager {
-    logParser = new ClaudeLogParser({ logPath, codonId: "readopt", parsingInterval: 100 });
-    return new PiSdkManager(tempDir, tempDir, logger, logParser);
+    return track(new PiSdkManager(tempDir, tempDir, logger, logPath));
   }
 
   test("an adopted model pi lacks is injected again and the session starts", async () => {
@@ -977,7 +1185,8 @@ describe("PiSdkManager spawn-time re-adoption", () => {
     expect((await createPiModelRuntime()).getModel("xai", MODEL_ID)).toBeUndefined();
 
     await manager.spawn(codonWithEvidence("adopted from xai/grok-4.3"), null, {
-      logPath,
+      prompt: "irrelevant",
+      systemPrompt: null,
     });
     const started = manager.isRunning();
     // kill() waits for the aborted prompt, so nothing of it outlives the test.
@@ -993,15 +1202,18 @@ describe("PiSdkManager spawn-time re-adoption", () => {
     expect(requests.filter((url) => !url.startsWith("https://api.x.ai/"))).toEqual([]);
   }, 20000);
 
-  test("a model pi lacks whose record nothing vouches for fails setup with 'Pi model not found'", async () => {
+  test("a model pi lacks whose record nothing vouches for fails setup with 'Model not found in runtime catalog'", async () => {
     const logPath = path.join(tempDir, "not-adopted.jsonl");
     const manager = makeManager(logPath);
-    const exit = new Promise<number>((resolve) => manager.on("exit", resolve));
+    const exit = new Promise<number>((resolve) =>
+      manager.on("exit", ({ exitCode }) => resolve(exitCode)),
+    );
 
     // Process-wide injected rows persist: a fresh id, never injected.
     // A harness-only record (Pi's own row, now gone): nothing to adopt from.
     await manager.spawn(codonWithEvidence("pi catalog", "grok-spawn-readopt-2", "harness"), null, {
-      logPath,
+      prompt: "irrelevant",
+      systemPrompt: null,
     });
 
     expect(await exit).toBe(1);
@@ -1012,7 +1224,7 @@ describe("PiSdkManager spawn-time re-adoption", () => {
       .map((line) => JSON.parse(line))
       .find((msg) => msg.type === "result") as ResultMessage;
     expect(String(result.result)).toContain(
-      "Pi model not found: grok-spawn-readopt-2 (provider=xai, model=grok-spawn-readopt-2)",
+      "Model not found in runtime catalog: grok-spawn-readopt-2 (provider=xai, model=grok-spawn-readopt-2)",
     );
     expect(requests.filter((url) => url.startsWith("https://pi.dev/"))).toEqual([]);
   }, 20000);
@@ -1024,7 +1236,7 @@ describe("PiSdkManager spawn-time re-adoption", () => {
  * max(idleTimeout, 300s), because a legitimate build or test command can emit
  * no events for well over the 120s idle default. And when the watchdog DOES
  * fire, the IdleTimeoutError text must reach the result message — CodonRunner
- * classifies the failure from that text, and the bare "Pi session ended with
+ * classifies the failure from that text, and the bare "Agent session ended with
  * error" placeholder classifies as a generic API error instead of a timeout.
  */
 
@@ -1044,12 +1256,7 @@ describe("PiSdkManager adaptive watchdog", () => {
     prompt: (emit: (event: PiEvent) => void) => Promise<void>;
   }): Promise<{ exitCode: number; result: ResultMessage }> {
     const logPath = path.join(tempDir, `log-${Date.now()}.jsonl`);
-    logParser = new ClaudeLogParser({
-      logPath,
-      codonId: "pi-watchdog-test",
-      parsingInterval: 100,
-    });
-    const manager = new PiSdkManager(tempDir, tempDir, logger, logParser);
+    const manager = track(new PiSdkManager(tempDir, tempDir, logger, logPath));
     const m = manager as unknown as ManagerInternals;
 
     let subscriber: ((event: PiEvent) => void) | undefined;
@@ -1067,11 +1274,11 @@ describe("PiSdkManager adaptive watchdog", () => {
     m.session = fakeSession;
     m.sessionId = fakeSession.sessionId;
     m.startedAt = Date.now();
-    m.logStream = fs.createWriteStream(logPath);
+    m.openLog();
     m.subscribe(fakeSession, "pi/fake-model");
 
     const exitCodes: number[] = [];
-    manager.on("exit", (code: number) => exitCodes.push(code));
+    manager.on("exit", ({ exitCode }) => exitCodes.push(exitCode));
 
     // The prompt in two of these tests NEVER resolves — the watchdog firing is
     // the only thing that settles runPrompt. If the watchdog misses (the very
@@ -1083,7 +1290,7 @@ describe("PiSdkManager adaptive watchdog", () => {
     const deadline = 8_000;
     try {
       await Promise.race([
-        m.runPrompt(fakeSession, "do the thing", "pi/fake-model", args.idleTimeoutSec),
+        m.runPrompt(fakeSession, "do the thing", args.idleTimeoutSec),
         sleep(deadline).then(() => {
           throw new Error(
             `watchdog did not settle runPrompt within ${deadline}ms — the adaptive watchdog missed`,
@@ -1115,8 +1322,8 @@ describe("PiSdkManager adaptive watchdog", () => {
 
     expect(exitCode).toBe(1);
     expect(result.is_error).toBe(true);
-    // The IdleTimeoutError text must survive into the result — CodonRunner's
-    // classifyApiErrorText keys the "timeout" failure type off it.
+    // The IdleTimeoutError text must survive into the result — the exit
+    // verdict keys the "timeout" failure type off it.
     expect(String(result.result)).toMatch(/Idle timeout/);
   }, 10000);
 

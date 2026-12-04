@@ -165,7 +165,6 @@ export const serverReadyEventDataSchema = z.object({
   agentRootPath: z.string(), // Agent workspace directory (where agents work)
   dataPath: z.string(),
   port: z.number(),
-  proxyPort: z.number().optional(),
   outputDirectory: z.string().optional(), // Where outputs are copied (if configured)
 });
 
@@ -1314,8 +1313,10 @@ export function isJournaledEvent(
   return isServerStateEvent(event) || isAgenticBackboneEvent(event) || isSentinelEvent(event);
 }
 
-// Export client command types
-export type ClientCommand = z.infer<typeof clientCommandSchema>;
+// Export client command types. The union itself is not exported under the
+// `ClientCommand` name: that name is the hand-written union in
+// types/types.ts (and the validated wire type in command-schemas.ts);
+// derive it from clientCommandSchema where the schema's own shape is needed.
 export type StartCodonCommand = z.infer<typeof startCodonCommandSchema>;
 export type NextCodonCommand = z.infer<typeof nextCodonCommandSchema>;
 export type SkipCodonCommand = z.infer<typeof skipCodonCommandSchema>;
@@ -1332,7 +1333,7 @@ export type HistorySyncCommand = z.infer<typeof historySyncCommandSchema>;
 
 // Export type helpers
 export type ServerEventType = ServerEvent["type"];
-export type ClientCommandType = ClientCommand["type"];
+export type ClientCommandType = z.infer<typeof clientCommandSchema>["type"];
 
 // Export additional types that are used elsewhere
 export type ProcessExit = z.infer<typeof processExitSchema>;

@@ -9,6 +9,7 @@ import type {
   HankweaveGenerateTextResult,
 } from "../../server/types/llm-call-types.js";
 import { Logger } from "../../server/utils.js";
+import { captureEnv, restoreEnv } from "../utils/env-test-helpers.js";
 import { createMockLlm } from "../utils/mock-llm.js";
 import { MockLlmProviderRegistry } from "../utils/mock-llm-provider-registry.js";
 import { createTestSentinelManager } from "../utils/sentinel-test-harness.js";
@@ -25,6 +26,18 @@ class MockLogger extends Logger {
     this.logs.push({ message, level });
   }
 }
+
+// The suite runner sets HANKWEAVE_RUNTIME_NO_ONLINE_MODEL_CHECKS=1 for every
+// suite, and with it the manager runs no provider health checks; several
+// tests here are about health checks that run.
+let originalEnv: Record<string, string | undefined>;
+beforeEach(() => {
+  originalEnv = captureEnv();
+  delete process.env.HANKWEAVE_RUNTIME_NO_ONLINE_MODEL_CHECKS;
+});
+afterEach(() => {
+  restoreEnv(originalEnv);
+});
 
 describe("SentinelManager - Large Tasks", () => {
   let testDir: string;

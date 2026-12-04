@@ -15,11 +15,9 @@ import { PI_HARNESS } from "../provider-ids.js";
  * - The retired "pi" pseudo-provider encoding (providerId "pi", modelId
  *   "<provider>/<model>") and the removed opencode shim's (providerId
  *   "opencode", modelId "<provider>/<model>") map to the real provider by
- *   splitting on the first slash. Legacy entries are treated as
- *   routing-derived, not user-forced, so no harnessOverride is set — a legacy
- *   plan that explicitly forced an Anthropic model onto pi re-routes to the
- *   Agent SDK on resume (release-noted). "openrouter/…" modelIds map to
- *   provider "openrouter" verbatim.
+ *   splitting on the first slash. "openrouter/…" modelIds map to provider
+ *   "openrouter" verbatim. Explicit harnessOverride choices are preserved;
+ *   legacy encodings alone do not establish an explicit runner choice.
  * - A bare id under either encoding keeps its raw shape: nothing infers a
  *   provider any more. Under "opencode" it now runs on Pi's OpenCode Zen
  *   provider; under "pi" no harness runs it and dispatch says so.

@@ -1,17 +1,22 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { getExtractionBaseDir } from "./runtime-extractor-base.js";
 import { renameWithRetrySync } from "./utils.js";
 
 /**
  * Where model data lives on disk and whether hankweave may go online for it.
  * Shared by the model catalog (server/llm) and Pi's catalog
- * (pi-model-catalog.ts), which keeps its models store in the same directory.
+ * (harness/pi/model-catalog.ts), which keeps its models store in the same directory.
  */
 
-/** The catalog directory: $HANKWEAVE_MODEL_CATALOG_DIR, else <cache dir>/model-catalog. */
+/**
+ * The catalog directory: $HANKWEAVE_MODEL_CATALOG_DIR, else
+ * <cache dir>/model-catalog, where the cache dir is $HANKWEAVE_CACHE_DIR or
+ * ~/.hankweave.
+ */
 export function getModelCatalogDir(env: NodeJS.ProcessEnv = process.env): string {
-  return env.HANKWEAVE_MODEL_CATALOG_DIR || path.join(getExtractionBaseDir(), "model-catalog");
+  const cacheDir = env.HANKWEAVE_CACHE_DIR || path.join(os.homedir(), ".hankweave");
+  return env.HANKWEAVE_MODEL_CATALOG_DIR || path.join(cacheDir, "model-catalog");
 }
 
 /**

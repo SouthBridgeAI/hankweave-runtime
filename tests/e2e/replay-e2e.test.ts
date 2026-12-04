@@ -83,14 +83,14 @@ async function replayAndVerify(scenario: ReplayScenario, logPrefix: string) {
 }
 
 // ──────────────────────────────────────────────────────
-// 1. Replay init-generated hank (4 codons: haiku, gemini, pi, gpt)
+// 1. Replay init-generated hank (4 codons, all on Pi: haiku, gemini, haiku, gpt)
 // ──────────────────────────────────────────────────────
 
 // This block was previously skipped for opencode-replay flakiness (the
 // analyze-opencode codon did not replay to a deterministic codon.completed).
-// The opencode shim was removed in the shim reorg — the init template is now
-// haiku (Claude SDK), gemini (embedded Pi agent), pi, and gpt
-// (pi/openai-codex) — so the block is re-enabled.
+// The opencode shim was removed in the shim reorg and every init codon now
+// runs on the embedded Pi agent (pi/anthropic, pi/google, pi/openai-codex),
+// so the block is re-enabled.
 describe("Replay E2E — init-generated hank", () => {
   const INIT_DIR = path.join(TEST_AREA, `replay-init-${TEST_TIMESTAMP}`);
 
@@ -158,7 +158,7 @@ describe("Replay E2E — init-generated hank", () => {
         configPath: path.join(INIT_DIR, "hank.json"),
         dataDir: path.join(INIT_DIR, "data"),
         expectedCodonCount: 4,
-        codonIds: ["analyze-haiku", "analyze-gemini", "analyze-pi", "analyze-gpt"],
+        codonIds: ["analyze-haiku", "analyze-gemini-flash", "analyze-haiku-1", "analyze-gpt-terra"],
       },
       "[Replay-Init]",
     );
@@ -184,7 +184,12 @@ describe("Replay E2E — init-generated hank", () => {
           configPath: path.join(INIT_DIR, "hank.json"),
           dataDir: path.join(INIT_DIR, "data"),
           expectedCodonCount: 4,
-          codonIds: ["analyze-haiku", "analyze-gemini", "analyze-pi", "analyze-gpt"],
+          codonIds: [
+            "analyze-haiku",
+            "analyze-gemini-flash",
+            "analyze-haiku-1",
+            "analyze-gpt-terra",
+          ],
         },
         "[Replay-Timing]",
       );

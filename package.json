@@ -1,6 +1,6 @@
 {
   "name": "hankweave",
-  "version": "0.13.4",
+  "version": "0.14.1",
   "description": "Orchestration runtime for antibrittle agentic workflows",
   "author": {
     "name": "Southbridge AI",
@@ -9,7 +9,8 @@
   "keywords": [
     "hankweave"
   ],
-  "homepage": "https://github.com/SouthBridgeAI/hankweave-runtime",
+  "homepage": "https://hankweave.southbridge.ai",
+  "license": "Apache-2.0",
   "type": "module",
   "publishConfig": {
     "access": "public"
@@ -17,9 +18,7 @@
   "bin": {
     "hankweave": "dist/index.js"
   },
-  "main": "./dist/index.js",
   "exports": {
-    ".": "./dist/index.js",
     "./schemas": {
       "types": "./dist/exports/schemas.d.ts",
       "import": "./dist/exports/schemas.js",
@@ -33,7 +32,9 @@
   },
   "files": [
     "dist",
-    "schemas"
+    "!dist/index.js.map",
+    "schemas",
+    "NOTICE"
   ],
   "engines": {
     "node": ">=22.19.0"
@@ -57,7 +58,6 @@
     "test:live": "bun scripts/test-suite.ts --tier e2e-live",
     "test:heavy": "bun scripts/test-suite.ts --tier e2e-heavy",
     "test:ci": "bun scripts/test-suite.ts --retries 1",
-    "test:long": "bun scripts/test-suite.ts --tier e2e-marathon",
     "test:unit": "bun tests/unit/cleanup-after-tests.ts && bun test tests/unit tests/utils && bun tests/unit/cleanup-after-tests.ts",
     "test:integration": "bun test tests/integration",
     "test:e2e:check": "bun tests/utils/check-test-ready.ts",
@@ -85,36 +85,32 @@
     "@types/proper-lockfile": "4.1.4",
     "ajv": "^8.17.1",
     "ajv-formats": "^3.0.1",
+    "eta": "^3.5.0",
+    "fast-glob": "^3.3.3",
+    "lodash.merge": "^4.6.2",
+    "micromatch": "^4.0.8",
+    "proper-lockfile": "4.1.2",
+    "simple-git": "^3.28.0",
     "tsx": "^4.19.0",
     "typescript": "^7.0.2",
     "verdaccio": "^6.2.4",
     "zod-to-json-schema": "^3.25.1"
   },
   "dependencies": {
-    "@ai-sdk/amazon-bedrock": "^3",
-    "@ai-sdk/anthropic": "^2.0.94",
-    "@ai-sdk/google": "^2.0.7",
-    "@ai-sdk/groq": "^2.0.11",
-    "@ai-sdk/openai": "^2.0.18",
-    "@anthropic-ai/claude-agent-sdk": "0.3.284",
-    "@clack/prompts": "^1.0.0",
-    "@earendil-works/pi-ai": "^0.87.1",
-    "@earendil-works/pi-coding-agent": "^0.87.1",
-    "ai": "^5.0.15",
-    "crossws": "^0.4.1",
-    "eta": "^3.5.0",
-    "fast-glob": "^3.3.3",
-    "lodash.merge": "^4.6.2",
-    "micromatch": "^4.0.8",
-    "posthog-node": "^5.24.10",
-    "proper-lockfile": "4.1.2",
-    "simple-git": "^3.28.0",
-    "srvx": "^0.10.0",
+    "@ai-sdk/amazon-bedrock": "3.0.148",
+    "@ai-sdk/anthropic": "2.0.117",
+    "@ai-sdk/google": "2.0.115",
+    "@ai-sdk/groq": "2.0.66",
+    "@ai-sdk/openai": "2.0.145",
+    "@earendil-works/pi-ai": "1.7.0",
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "ai": "5.0.295",
+    "crossws": "^0.4.17",
+    "srvx": "^1.0.8",
     "zod": "^3.25.74"
   },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/SouthBridgeAI/hankweave-runtime.git"
-  },
-  "license": "Apache-2.0"
+  }
 }

@@ -219,15 +219,45 @@ export class ProviderHealth {
   // === Health Checks ===
 
   /**
-   * Check every available provider. Providers with a model-list API are
-   * checked by listing models (free, and no model id to keep current);
-   * the rest (amazon-bedrock) by a one-token generation against the
-   * health-check candidates.
+   * The providers (lowercase ids) that serve these sentinel models. A model
+   * the catalog doesn't know names no provider: its sentinel is skipped at
+   * load for that reason, health or not.
    */
-  public async performHealthChecks(): Promise<Map<string, ProviderStatus>> {
+  public providersForModels(models: readonly string[]): Set<string> {
+    const ids = new Set<string>();
+    for (const model of models) {
+      const info = this.lookup(model);
+      if (info) ids.add(info.providerId.toLowerCase());
+    }
+    return ids;
+  }
+
+  /**
+   * Count these available providers (every available one when `ids` is left
+   * out) healthy without checking them: with noOnlineModelChecks, Hankweave
+   * asks no provider anything before a sentinel's own model call.
+   */
+  public assumeHealthy(ids?: ReadonlySet<string>): void {
+    for (const [id, status] of this.providerStatus) {
+      if (status.status === "available" && (!ids || ids.has(id))) {
+        this.providerStatus.set(id, { ...status, healthy: true, error: undefined });
+      }
+    }
+  }
+
+  /**
+   * Check every available provider, or only those `only` names. Providers
+   * with a model-list API are checked by listing models (free, and no model
+   * id to keep current); the rest (amazon-bedrock) by a one-token generation
+   * against the health-check candidates.
+   */
+  public async performHealthChecks(
+    only?: ReadonlySet<string>,
+  ): Promise<Map<string, ProviderStatus>> {
     this.logger?.log("Starting provider health checks", "debug");
 
-    const checks = Array.from(this.providers.entries()).map(async ([id, provider]) => {
+    const checked = Array.from(this.providers.entries()).filter(([id]) => !only || only.has(id));
+    const checks = checked.map(async ([id, provider]) => {
       const status = this.providerStatus.get(id);
       if (!status || status.status !== "available") {
         this.logger?.log(`Skipping health check for ${id} (not available)`, "debug");

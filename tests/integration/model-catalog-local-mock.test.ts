@@ -1,30 +1,27 @@
 #!/usr/bin/env bun
 /**
- * A model no catalog lists, run for real on both harnesses against local mock
- * providers — offline, keyless, deterministic (spec 70).
+ * A model no catalog lists, run for real on pi against local mock providers
+ * (Anthropic and OpenAI-compatible) — offline, keyless, deterministic
+ * (spec 70).
  *
  * The hank declares the model in its own `models` block, the way an author
- * runs a model released after every catalog source was last refreshed:
+ * runs a model released after every catalog source was last refreshed.
+ * Pi's catalog lacks the id, so the startup model check (spec 72: Pi says
+ * unknown-model, hankweave's catalog has the block's record) has Pi adopt
+ * it: a row copied from the newest same-family sibling (claude-haiku-4-5,
+ * deepseek-flash) goes into this process's models.json. The user's own
+ * models.json — here, one that points pi's built-in provider at the mock —
+ * must survive that merge.
  *
- * - Claude route: the pinned Claude Code does not know the id either, so it
- *   prices the codon at its default model's rate and marks the usage
- *   `costBasis: "unknown"`. The codon's final cost must come from the catalog
- *   price instead.
- * - Pi route: Pi's catalog lacks the id, so the startup model check (spec 72:
- *   Pi says unknown-model, hankweave's catalog has the block's record) has Pi
- *   adopt it: a row copied from the newest same-family sibling
- *   (deepseek-flash) goes into this process's models.json. The user's own
- *   models.json — here, one that points pi's built-in deepseek provider at the
- *   mock — must survive that merge.
- *
- * A second pair declares a price for a model each harness already prices
+ * A second pair declares a price for a model pi already prices
  * (anthropic/claude-haiku-4-5 and deepseek/deepseek-flash): a declared price
- * is what the run records, over the harness's own total.
+ * is what the run records, over pi's own total.
  *
  * The last block runs Models.load in process against local mocks of the
- * catalog's network sources: Anthropic's model list (asked only on a catalog
- * miss, cached in probes.json), models.dev (the background refresh of stale
- * sources), and the switches that keep all of it off the network.
+ * catalog's network sources: Anthropic's model list (asked by the sentinel
+ * check only on a catalog miss, cached in probes.json), models.dev (the
+ * background refresh of stale sources), and the switches that keep all of it
+ * off the network.
  *
  * Prices are set absurdly high ($1000 per million tokens) so a catalog-priced
  * cost cannot be confused with a guessed one.
@@ -33,7 +30,6 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, mock, tes
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { ClaudeModelCheck } from "../../server/harness/claude/model-check.js";
 import { modelHarnesses } from "../../server/harnesses.js";
 import {
   type ModelCheck,
@@ -46,6 +42,7 @@ import {
   isModelCatalogOffline,
   recordConfiguredNoOnlineModelChecks,
 } from "../../server/model-catalog-settings.js";
+import { AiSdkModelCheck } from "../../server/sentinels/model-check.js";
 import { type LaunchedServer, launchHankweave } from "../utils/hankweave-server-test-helpers.js";
 import { getFreePort } from "../utils/test-helpers.js";
 
@@ -238,17 +235,28 @@ async function runToCompletion(hankDir: string, env: Record<string, string>, pre
   }
 }
 
-/** Run the hank's codon on the Claude Agent SDK against a local Anthropic mock. */
-async function runOnClaude(model: string, options: { basedOn?: string } = {}) {
+/** Run the hank's Anthropic codon on pi against a local Anthropic mock. */
+async function runAnthropicOnPi(model: string, options: { basedOn?: string } = {}) {
   const mock = startMockAnthropic();
   cleanups.push(() => mock.server.stop(true));
+  const piDir = fs.mkdtempSync(path.join(os.tmpdir(), "catalog-mock-pi-anthropic-"));
+  cleanups.push(() => fs.rmSync(piDir, { recursive: true, force: true }));
+  // The user's own pi config: point the built-in anthropic provider at the mock.
+  const mockBaseUrl = `http://127.0.0.1:${mock.server.port}`;
+  fs.writeFileSync(
+    path.join(piDir, "models.json"),
+    JSON.stringify({ providers: { anthropic: { baseUrl: mockBaseUrl } } }),
+  );
   const finalCost = await runToCompletion(
     writeHank(model, options),
     {
+      PI_CODING_AGENT_DIR: piDir,
+      PI_OFFLINE: "1",
       ANTHROPIC_API_KEY: "sk-ant-test-never-valid",
-      ANTHROPIC_BASE_URL: `http://127.0.0.1:${mock.server.port}`,
+      // Hankweave's own Anthropic client (the startup health check) reads this.
+      ANTHROPIC_BASE_URL: mockBaseUrl,
     },
-    "[catalog-claude-mock]",
+    "[catalog-pi-anthropic-mock]",
   );
   return { finalCost, models: mock.models };
 }
@@ -281,13 +289,12 @@ async function runOnPi(model: string, options: { basedOn?: string } = {}) {
 }
 
 describe("a model no catalog lists, declared in the hank's models block", () => {
-  test("runs on the Claude Agent SDK and is costed from the catalog, not Claude Code's guess", async () => {
-    const { finalCost, models } = await runOnClaude("anthropic/claude-mock-new-1", {
+  test("an Anthropic model runs on pi and is costed from the declared price", async () => {
+    const { finalCost, models } = await runAnthropicOnPi("anthropic/claude-mock-new-1", {
       basedOn: "anthropic/claude-haiku-4-5",
     });
     expect(models).toContain("claude-mock-new-1");
-    // Claude Code's default-model guess would be ~$0.0003 per call.
-    expect(finalCost).toBeGreaterThanOrEqual(CATALOG_PRICED_CALL);
+    expect(finalCost).toBeCloseTo(CATALOG_PRICED_CALL, 6);
   }, 120_000);
 
   test("runs on pi via a row injected from its same-family sibling", async () => {
@@ -300,11 +307,10 @@ describe("a model no catalog lists, declared in the hank's models block", () => 
 });
 
 describe("a declared price for a model the harness prices itself", () => {
-  test("Claude Code's own price is replaced by the declared one", async () => {
-    const { finalCost, models } = await runOnClaude("anthropic/claude-haiku-4-5");
+  test("pi's own price for an Anthropic model is replaced by the declared one", async () => {
+    const { finalCost, models } = await runAnthropicOnPi("anthropic/claude-haiku-4-5");
     expect(models).toContain("claude-haiku-4-5");
-    // Claude Code's list price would be ~$0.0001 for the call.
-    expect(finalCost).toBeGreaterThanOrEqual(CATALOG_PRICED_CALL);
+    expect(finalCost).toBeCloseTo(CATALOG_PRICED_CALL, 6);
   }, 120_000);
 
   test("pi's own price for deepseek-flash is replaced by the declared one", async () => {
@@ -371,14 +377,28 @@ describe("Models.load against local mocks of the catalog's network sources", () 
     server.stop(true);
   });
 
+  // The AI SDK check reads sentinel keys (and the base URL) from process.env.
+  let savedAnthropicEnv: Record<string, string | undefined>;
   beforeEach(() => {
     requests = [];
     maxProbesInFlight = 0;
     catalogFetch.mockClear();
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hw-models-mock-"));
+    savedAnthropicEnv = {
+      ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+      ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL,
+      HANKWEAVE_SENTINEL_ANTHROPIC_API_KEY: process.env.HANKWEAVE_SENTINEL_ANTHROPIC_API_KEY,
+    };
+    delete process.env.HANKWEAVE_SENTINEL_ANTHROPIC_API_KEY;
+    process.env.ANTHROPIC_API_KEY = "sk-test";
+    process.env.ANTHROPIC_BASE_URL = base();
   });
 
   afterEach(() => {
+    for (const [name, value] of Object.entries(savedAnthropicEnv)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
     Models.loadForParsing({}, { harnesses: modelHarnesses(), bundledOnly: true });
     recordConfiguredNoOnlineModelChecks(false);
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -395,21 +415,40 @@ describe("Models.load against local mocks of the catalog's network sources", () 
     ),
   );
 
-  function load(models: string[], options: Partial<ModelsLoadOptions> = {}): Promise<Models> {
-    return Models.load({
-      raw: {
-        hank: {
-          hank: models.map((model, i) => ({
-            id: `c${i}`,
-            name: `Codon ${i}`,
-            model,
-            continuationMode: "fresh",
-            promptText: "hi",
+  /**
+   * A hank whose one codon watches with a sentinel per model: sentinels run
+   * on the AI SDK, whose check asks the provider's model list on a catalog
+   * miss (the codon's own model is not under test here).
+   */
+  function hankWithSentinels(models: string[]) {
+    return {
+      hank: [
+        {
+          id: "c0",
+          name: "Codon 0",
+          model: "anthropic/claude-haiku-4-5",
+          continuationMode: "fresh",
+          promptText: "hi",
+          sentinels: models.map((model, i) => ({
+            sentinelConfig: {
+              id: `s${i}`,
+              name: `Sentinel ${i}`,
+              model,
+              trigger: { type: "event", on: ["assistant.action"] },
+              execution: { strategy: "immediate" },
+              userPromptText: "u",
+            },
           })),
         },
-      },
-      harnesses: { codon: [new ClaudeModelCheck()], sentinel: [] },
-      env: { ANTHROPIC_API_KEY: "sk-test", ANTHROPIC_BASE_URL: base() },
+      ],
+    };
+  }
+
+  function load(models: string[], options: Partial<ModelsLoadOptions> = {}): Promise<Models> {
+    return Models.load({
+      raw: { hank: hankWithSentinels(models) },
+      harnesses: { codon: [], sentinel: [new AiSdkModelCheck()] },
+      env: {},
       network: true,
       prerequisites: true,
       background: false,
@@ -433,21 +472,23 @@ describe("Models.load against local mocks of the catalog's network sources", () 
     const models = await load(["anthropic/claude-haiku-4-5", "anthropic/claude-probed-1"]);
 
     expect(requests).toEqual(["/v1/models/claude-probed-1"]);
-    expect(confirmed(models.check("anthropic/claude-haiku-4-5")).provenance?.evidence).toBe(
-      "catalog",
-    );
-    const probed = confirmed(models.check("anthropic/claude-probed-1"));
+    expect(
+      confirmed(models.check("anthropic/claude-haiku-4-5", "sentinel")).provenance?.evidence,
+    ).toBe("catalog");
+    const probed = confirmed(models.check("anthropic/claude-probed-1", "sentinel"));
     expect(probed.provenance).toMatchObject({
       confidence: "provisional",
       priceStatus: "unknown",
-      evidence: "anthropic GET /v1/models",
+      evidence: "anthropic GET /v1/models/claude-probed-1",
     });
     expect(fs.existsSync(path.join(tmp, "catalog", "probes.json"))).toBe(true);
 
     requests = [];
     const again = await load(["anthropic/claude-probed-1"]);
     expect(requests).toEqual([]);
-    expect(confirmed(again.check("anthropic/claude-probed-1")).provenance).toMatchObject({
+    expect(
+      confirmed(again.check("anthropic/claude-probed-1", "sentinel")).provenance,
+    ).toMatchObject({
       confidence: "provisional",
       evidence: "catalog",
     });
@@ -462,24 +503,21 @@ describe("Models.load against local mocks of the catalog's network sources", () 
 
     expect(maxProbesInFlight).toBe(3);
     for (const id of ["claude-slow-1", "claude-slow-2", "claude-slow-3"]) {
-      expect(models.check(`anthropic/${id}`).ok).toBe(true);
+      expect(models.check(`anthropic/${id}`, "sentinel").ok).toBe(true);
     }
   });
 
   test("rejects a model Anthropic does not list, and says when the list could not be asked", async () => {
     const models = await load(["anthropic/claude-imaginary-7", "anthropic/claude-gateway-1"]);
 
-    const imaginary = failed(models.check("anthropic/claude-imaginary-7"));
+    const imaginary = failed(models.check("anthropic/claude-imaginary-7", "sentinel"));
     expect(imaginary).toMatchObject({ kind: "unknown-model", stage: "harness" });
-    // The Claude route has no list of its own: the catalog's newest ids follow.
     expect(imaginary.message).toStartWith(
-      "Anthropic's API does not list 'anthropic/claude-imaginary-7' (anthropic GET /v1/models/claude-imaginary-7). Closest: anthropic/",
+      "anthropic's API does not list 'anthropic/claude-imaginary-7' (anthropic GET /v1/models/claude-imaginary-7).",
     );
-    expect(imaginary.suggestions.length).toBeGreaterThan(0);
-    const gateway = failed(models.check("anthropic/claude-gateway-1"));
+    const gateway = failed(models.check("anthropic/claude-gateway-1", "sentinel"));
     expect(gateway.kind).toBe("unreachable");
     expect(gateway.message).toContain("HTTP 502");
-    expect(gateway.message).toContain("'models' block");
     // Both misses share one refresh of the missing models.dev cache before rejecting.
     expect(catalogFetch).toHaveBeenCalledTimes(1);
   });
@@ -489,8 +527,8 @@ describe("Models.load against local mocks of the catalog's network sources", () 
 
     expect(requests).toEqual([]);
     expect(catalogFetch).not.toHaveBeenCalled();
-    expect(failed(models.check("anthropic/claude-probed-1")).message).toContain(
-      "online model checks are off",
+    expect(failed(models.check("anthropic/claude-probed-1", "sentinel")).message).toStartWith(
+      "The model catalog does not list 'anthropic/claude-probed-1'.",
     );
   });
 
@@ -498,22 +536,9 @@ describe("Models.load against local mocks of the catalog's network sources", () 
     const offline = { noOnlineModelChecks: true };
     const loadWith = (env: NodeJS.ProcessEnv, runtime: unknown) =>
       Models.load({
-        raw: {
-          hank: {
-            hank: [
-              {
-                id: "c0",
-                name: "Codon 0",
-                model: "anthropic/claude-probed-1",
-                continuationMode: "fresh",
-                promptText: "hi",
-              },
-            ],
-          },
-          runtime,
-        },
-        harnesses: { codon: [new ClaudeModelCheck()], sentinel: [] },
-        env: { ANTHROPIC_API_KEY: "sk-test", ANTHROPIC_BASE_URL: base(), ...env },
+        raw: { hank: hankWithSentinels(["anthropic/claude-probed-1"]), runtime },
+        harnesses: { codon: [], sentinel: [new AiSdkModelCheck()] },
+        env,
         network: true,
         prerequisites: true,
         background: true,
@@ -533,7 +558,7 @@ describe("Models.load against local mocks of the catalog's network sources", () 
 
     const online = await loadWith({ HANKWEAVE_RUNTIME_NO_ONLINE_MODEL_CHECKS: "0" }, offline);
     expect(requests).toContain("/v1/models/claude-probed-1");
-    expect(online.check("anthropic/claude-probed-1").ok).toBe(true);
+    expect(online.check("anthropic/claude-probed-1", "sentinel").ok).toBe(true);
     await waitForFile(path.join(tmp, "catalog", "models-dev.json"));
   });
 
@@ -548,7 +573,7 @@ describe("Models.load against local mocks of the catalog's network sources", () 
     requests = [];
     const next = await load(["anthropic/claude-refreshed-1"]);
     expect(requests).toEqual([]);
-    const refreshed = confirmed(next.check("anthropic/claude-refreshed-1"));
+    const refreshed = confirmed(next.check("anthropic/claude-refreshed-1", "sentinel"));
     expect(refreshed.provenance?.source).toStartWith("models.dev live ");
     expect(refreshed.provenance?.evidence).toBe("catalog");
   });

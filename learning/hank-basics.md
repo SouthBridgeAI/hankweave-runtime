@@ -44,10 +44,12 @@ How hard it is to understand what's happening
 
 A hank is a JSON file that defines your entire agentic workflow: prompts, execution blocks, setup scripts, monitors, and more. It's the program that Hankweave runs.
 
-Run `hankweave init` to scaffold a simple hank in the current folder:
+Run `hankweave --init` in an empty folder to scaffold a simple hank there, then check it and run it on its sample data:
 
 ```
-<hankweave init command>
+npx hankweave --init
+npx hankweave --validate hank.json ./data
+npx hankweave hank.json ./data
 ```
 
 Hanks are organized to be:
@@ -89,7 +91,7 @@ A **hank** is a sequence of codons (blocks of agentic work). A **codon** is a si
 }
 ```
 
-When this runs, Hankweave creates an isolated execution environment, spawns the agent harness (Claude Code, Gemini CLI, etc.), tracks the specified files, and checkpoints the result when complete. The behavior is captured, not emergent.
+When this runs, Hankweave creates an isolated execution environment, starts the embedded Pi coding agent on the configured model, tracks the specified files, and checkpoints the result when complete. The behavior is captured, not emergent.
 
 Because codons run through standard agent harnesses, developing them is straightforward: get something working in Claude Code or Codex (or whatever agent is popular the week you're reading this), then capture that working state into a codon that you can share, version control, reuse and maintain.
 
@@ -243,7 +245,7 @@ Every tool call, file write, and decision is captured in the **event log** from 
 
 ```
 [14:23:01] codon:schema started
-[14:23:01] harness:claude-code spawned
+[14:23:01] harness:pi spawned
 [14:23:02] tool:read_file ./data/raw.csv
 [14:23:03] tool:write_file ./src/schema/types.ts
 [14:23:15] tool:bash bun run typecheck

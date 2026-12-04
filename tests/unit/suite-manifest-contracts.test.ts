@@ -5,9 +5,8 @@
  *    keys it declared (`needsEnv` gates+grants, `optionalEnv` grants) and
  *    strips every other `PROVIDER_KEY_ENV_VARS` entry, so an undeclared
  *    provider dependency fails where it lies instead of silently spending.
- *    pi's on-disk credential store is covered the same way: a suite that does
- *    not declare `CODEX_AUTH_JSON` gets `PI_CODING_AGENT_DIR` pointed at an
- *    empty directory the runner owns.
+ *    pi's shared credential store needs an explicit `usesPiAuthStore` grant;
+ *    other suites get `PI_CODING_AGENT_DIR` pointed at an empty directory.
  *
  * 2. Manifest invariants — the free tiers are enforced-$0 structurally:
  *    no `needsEnv`, `estCostUsd === 0`, every declared key is a real
@@ -23,8 +22,8 @@ import { DEFAULT_TIERS, PROVIDER_KEY_ENV_VARS, resolveSuites, SUITES } from "../
 
 const ROOT = path.resolve(import.meta.dir, "../..");
 
-// Where the runner points pi for suites that did not declare the openai-codex
-// marker. buildSuiteEnv only writes the value into the env; the runner creates
+// Where the runner points pi for suites without a shared-store grant.
+// buildSuiteEnv only writes the value into the env; the runner creates
 // the directory, so a plain string is enough here.
 const KEYLESS_PI_DIR = "/test-runs/example/pi-agent-keyless/suite";
 
@@ -117,30 +116,7 @@ describe("key enforcement (buildSuiteEnv)", () => {
     expect(env.EXTRA).toBe("added");
   });
 
-  test("HANKWEAVE_RUNTIME_LOG_PARSING_INTERVAL defaults to 100 but suite.env can override", () => {
-    const defaulted = buildSuiteEnv({}, baseEnv(), KEYLESS_PI_DIR);
-    expect(defaulted.HANKWEAVE_RUNTIME_LOG_PARSING_INTERVAL).toBe("100");
-
-    // Even an ambient value in the parent shell is overridden by the default.
-    const ambient = buildSuiteEnv(
-      {},
-      {
-        ...baseEnv(),
-        HANKWEAVE_RUNTIME_LOG_PARSING_INTERVAL: "1000",
-      },
-      KEYLESS_PI_DIR,
-    );
-    expect(ambient.HANKWEAVE_RUNTIME_LOG_PARSING_INTERVAL).toBe("100");
-
-    const overridden = buildSuiteEnv(
-      { env: { HANKWEAVE_RUNTIME_LOG_PARSING_INTERVAL: "250" } },
-      baseEnv(),
-      KEYLESS_PI_DIR,
-    );
-    expect(overridden.HANKWEAVE_RUNTIME_LOG_PARSING_INTERVAL).toBe("250");
-  });
-
-  test("a suite not declaring CODEX_AUTH_JSON has pi's credential store redirected", () => {
+  test("a suite without a store grant has pi's credential store redirected", () => {
     // Redirected over an ambient value AND over suite.env: the store is a
     // credential, and a suite cannot grant itself one without declaring it.
     const env = buildSuiteEnv(
@@ -151,17 +127,115 @@ describe("key enforcement (buildSuiteEnv)", () => {
     expect(env.PI_CODING_AGENT_DIR).toBe(KEYLESS_PI_DIR);
   });
 
-  test("declaring CODEX_AUTH_JSON leaves pi's credential store alone", () => {
+  test("a store grant preserves the configured directory independently of env-key declarations", () => {
     const ambient = { ...baseEnv(), PI_CODING_AGENT_DIR: "/home/dev/.pi/agent" };
-    const needs = buildSuiteEnv({ needsEnv: ["CODEX_AUTH_JSON"] }, ambient, KEYLESS_PI_DIR);
-    expect(needs.PI_CODING_AGENT_DIR).toBe("/home/dev/.pi/agent");
-    const optional = buildSuiteEnv({ optionalEnv: ["CODEX_AUTH_JSON"] }, ambient, KEYLESS_PI_DIR);
-    expect(optional.PI_CODING_AGENT_DIR).toBe("/home/dev/.pi/agent");
+    const granted = buildSuiteEnv({ usesPiAuthStore: true }, ambient, KEYLESS_PI_DIR);
+    expect(granted.PI_CODING_AGENT_DIR).toBe("/home/dev/.pi/agent");
+    expect(granted).not.toHaveProperty("CODEX_AUTH_JSON");
 
-    // No ambient value: nothing is conjured up either.
-    const bare = buildSuiteEnv({ needsEnv: ["CODEX_AUTH_JSON"] }, baseEnv(), KEYLESS_PI_DIR);
+    // With no override pi still uses its default ~/.pi/agent directory.
+    const bare = buildSuiteEnv({ usesPiAuthStore: true }, baseEnv(), KEYLESS_PI_DIR);
     expect(bare).not.toHaveProperty("PI_CODING_AGENT_DIR");
   });
+
+  test("the Codex marker alone does not grant access to the shared store", () => {
+    const env = buildSuiteEnv(
+      { needsEnv: ["CODEX_AUTH_JSON"] },
+      { ...baseEnv(), PI_CODING_AGENT_DIR: "/home/dev/.pi/agent" },
+      KEYLESS_PI_DIR,
+    );
+    expect(env.CODEX_AUTH_JSON).toBe("secret-CODEX_AUTH_JSON");
+    expect(env.PI_CODING_AGENT_DIR).toBe(KEYLESS_PI_DIR);
+  });
+});
+
+describe("pi stored auth through the suite environment", () => {
+  test.each([
+    { name: "Codex only", codex: true, anthropic: false, granted: true },
+    { name: "Anthropic only", codex: false, anthropic: true, granted: true },
+    { name: "both", codex: true, anthropic: true, granted: true },
+    { name: "neither (no auth file)", codex: false, anthropic: false, granted: true },
+    { name: "both stored, no grant", codex: true, anthropic: true, granted: false },
+  ])(
+    "$name",
+    async ({ codex, anthropic, granted }) => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "suite-pi-auth-"));
+      try {
+        const agentDir = path.join(dir, "agent");
+        fs.mkdirSync(agentDir);
+        const credential = {
+          type: "oauth",
+          access: "fixture-access-token",
+          refresh: "fixture-refresh-token",
+          expires: Date.now() + 3_600_000,
+        };
+        const store = {
+          ...(codex ? { "openai-codex": { ...credential, accountId: "fixture-account" } } : {}),
+          ...(anthropic ? { anthropic: credential } : {}),
+        };
+        if (codex || anthropic) {
+          fs.writeFileSync(path.join(agentDir, "auth.json"), JSON.stringify(store));
+        }
+        const env = buildSuiteEnv(
+          { usesPiAuthStore: granted },
+          {
+            PATH: process.env.PATH,
+            // Windows needs SystemRoot even when the probe's credentials are isolated.
+            ...(process.platform === "win32"
+              ? { SystemRoot: process.env.SystemRoot ?? "C:\\Windows" }
+              : {}),
+            HOME: dir,
+            PI_CODING_AGENT_DIR: agentDir,
+            PI_OFFLINE: "1",
+          },
+          path.join(dir, "empty"),
+        );
+        // Probe pi's real auth resolution in a child so neither the developer's
+        // environment nor Bun's automatic .env loading can supply credentials.
+        // `checkAuth`, not `hasConfiguredAuth`: the latter reports a working
+        // stored OAuth credential as unconfigured.
+        // The fixtures never reach a provider or refresh a real OAuth token.
+        // Bun 1.3.14's spawnSync + timeout can return a premature null exit
+        // code on Windows (oven-sh/bun#33932). Await the async child instead.
+        const probe = Bun.spawn(
+          [
+            process.execPath,
+            "--no-env-file",
+            "-e",
+            `import { applyEnvOverlay, buildEnvOverlay } from "./server/harness/environment.ts";
+           import { configureModelRuntime } from "./server/harness/pi/auth.ts";
+           globalThis.fetch = () => { throw new Error("Unexpected network request"); };
+           const runtime = await configureModelRuntime(applyEnvOverlay(process.env, buildEnvOverlay()));
+           console.log(JSON.stringify({
+             codex: !!await runtime.checkAuth("openai-codex"),
+             anthropic: !!await runtime.checkAuth("anthropic"),
+           }));`,
+          ],
+          { cwd: ROOT, env, stdout: "pipe", stderr: "pipe" },
+        );
+        // Allow cold SDK imports on CI; keep a deadline so a hung child is killed
+        // before the test's own timeout and its fixture directory is removed.
+        const deadline = setTimeout(() => probe.kill(), 30_000);
+        try {
+          const [exitCode, stdout, stderr] = await Promise.all([
+            probe.exited,
+            new Response(probe.stdout).text(),
+            new Response(probe.stderr).text(),
+          ]);
+          expect(exitCode, `Auth probe signal: ${probe.signalCode}; stderr: ${stderr}`).toBe(0);
+          expect(JSON.parse(stdout)).toEqual({
+            codex: granted && codex,
+            anthropic: granted && anthropic,
+          });
+        } finally {
+          clearTimeout(deadline);
+        }
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    },
+    60_000,
+  );
 });
 
 describe("spend metering (costFromStateFile)", () => {
@@ -304,13 +378,27 @@ describe("manifest invariants", () => {
     }
   });
 
-  test("free tiers are free structurally: $0 and no needsEnv", () => {
+  test("free tiers are free structurally: $0, no needsEnv, no shared store", () => {
     const free = new Set<string>(DEFAULT_TIERS);
     for (const suite of SUITES) {
       if (!free.has(suite.tier)) continue;
       expect(suite.estCostUsd).toBe(0);
       expect(suite.needsEnv ?? []).toEqual([]);
+      expect(suite.usesPiAuthStore ?? false).toBe(false);
     }
+  });
+
+  test("Codex suites and the Anthropic OAuth suite explicitly grant shared-store access", () => {
+    for (const suite of SUITES) {
+      if (
+        suite.needsEnv?.includes("CODEX_AUTH_JSON") ||
+        suite.id === "e2e-anthropic-oauth-session"
+      ) {
+        expect(suite.usesPiAuthStore).toBe(true);
+      }
+    }
+    const anthropic = SUITES.find((suite) => suite.id === "e2e-anthropic-oauth-session");
+    expect(anthropic?.needsEnv ?? []).not.toContain("CODEX_AUTH_JSON");
   });
 
   test("every needsEnv/optionalEnv entry is a known provider key", () => {

@@ -1,7 +1,7 @@
 import type { z } from "zod";
 import type { ServerEvent } from "../schemas/event-schemas.js";
 import type { CodonId } from "./branded-types.js";
-import type { AssistantMessage, logMessageSchema, ResultMessage } from "./claude-session-schema.js";
+import type { logMessageSchema } from "./codon-log-schema.js";
 import type { SentinelConfig } from "./sentinel-types.js";
 
 // Re-export types from config.ts (inferred from Zod schemas)
@@ -17,7 +17,6 @@ export type {
   RigSetupItem,
   RigShellCommand,
   RuntimeConfig,
-  ShellCommand,
 } from "../config.js";
 
 // -------------
@@ -111,9 +110,9 @@ export type ClientData =
 // Message ID Types
 // -------------
 
-export type ClaudeMessageId = `msg_${string}`;
+export type CodonMessageId = `msg_${string}`;
 export type UUIDMessageId = string; // Keep flexible for UUIDs
-export type MessageId = ClaudeMessageId | UUIDMessageId;
+export type MessageId = CodonMessageId | UUIDMessageId;
 
 // -------------
 // Checkpoint Status Types
@@ -270,7 +269,7 @@ export interface TokenUsage {
  * Individual check result from a shim's self-test.
  * Each check verifies a specific aspect of the environment setup.
  */
-export interface ShimSelfTestCheck {
+export interface RunnerSelfTestCheck {
   /** Name of the check (e.g., "sdk_installed", "api_key") */
   name: string;
   /** Whether this check passed */
@@ -283,7 +282,7 @@ export interface ShimSelfTestCheck {
  * Complete self-test result from a shim.
  * Shims use --self-test flag to verify their environment is properly configured.
  */
-export interface ShimSelfTestResult {
+export interface RunnerSelfTestResult {
   /** Information about the shim itself */
   shim: {
     /** Name of the harness manager (e.g., "pi-sdk-manager") */
@@ -301,7 +300,7 @@ export interface ShimSelfTestResult {
     found: boolean;
   };
   /** Array of individual check results */
-  checks: ShimSelfTestCheck[];
+  checks: RunnerSelfTestCheck[];
   /** Overall test result */
   overall: {
     /** Whether all checks passed */
@@ -315,111 +314,11 @@ export interface ShimSelfTestResult {
 // Synthetic Message Types
 // -------------
 
-/**
- * Synthetic timeout message structure.
- * Claude sends these special messages when API requests time out.
- * They have a specific structure that needs special handling.
- */
-export interface SyntheticTimeoutMessage {
-  type: "assistant";
-  message: {
-    id: string;
-    type: "message";
-    role: "assistant";
-    model: "<synthetic>";
-    content: "API Error: Request timed out.";
-    usage?: never;
-    stop_reason: null;
-    stop_sequence: null;
-  };
-}
-
-/**
- * Type guard to check if an assistant message is a synthetic timeout.
- * These messages need special handling as they indicate API failures.
- */
-export function isSyntheticTimeout(msg: ClaudeLogMessage): msg is SyntheticTimeoutMessage {
-  return (
-    msg.type === "assistant" &&
-    msg.message.model === "<synthetic>" &&
-    msg.message.content === "API Error: Request timed out."
-  );
-}
-
-/**
- * Type guard to check if a log message indicates a context exceeded error.
- * Detects two patterns:
- * - Pattern 1: Synthetic assistant message with "API Error: terminated" or
- *   output token maximum exceeded
- * - Pattern 2: Error result message carrying a context-exhaustion signal —
- *   output-token overflow OR input-context overflow.
- *
- * The input-overflow texts are the shapes each harness was OBSERVED to deliver
- * when the provider rejects an over-long prompt (probed against local mocks, see
- * intermediates/54-context-exceeded-testing/plan.md and the two
- * *-context-exceeded-mock integration tests):
- * - Claude Agent SDK normalizes Anthropic's 400 to a result reading
- *   "Prompt is too long".
- * - The embedded Pi agent passes OpenAI-compatible bodies through verbatim:
- *   `400: {"message":"This model's maximum context length is ...",
- *   "code":"context_length_exceeded"}`.
- *
- * Matching is gated on `is_error === true`: result texts on that path are
- * harness error reports, never model prose, so substring matching is safe.
- */
-export function isContextExceeded(msg: ClaudeLogMessage): boolean {
-  // Pattern 1: Synthetic assistant message with context exceeded indicators
-  if (msg.type === "assistant") {
-    const assistantMsg = msg as AssistantMessage;
-    if (
-      assistantMsg.message.model === "<synthetic>" &&
-      Array.isArray(assistantMsg.message.content) &&
-      assistantMsg.message.content.length === 1 &&
-      assistantMsg.message.content[0].type === "text"
-    ) {
-      const text = assistantMsg.message.content[0].text;
-      // Check for either "API Error: terminated" or output token maximum exceeded
-      return (
-        text === "API Error: terminated" ||
-        (text.includes("exceeded the") && text.includes("output token maximum"))
-      );
-    }
-  }
-
-  // Pattern 2: Error result message with an exhaustion signal (output-token
-  // overflow, or the observed input-overflow shapes from either harness).
-  if (msg.type === "result") {
-    const resultMsg = msg as ResultMessage;
-    if (resultMsg.is_error !== true || typeof resultMsg.result !== "string") {
-      return false;
-    }
-    const lower = resultMsg.result.toLowerCase();
-    return (
-      (lower.includes("exceeded the") && lower.includes("output token maximum")) ||
-      lower.includes("prompt is too long") ||
-      lower.includes("context_length_exceeded") ||
-      lower.includes("maximum context length")
-    );
-  }
-
-  // Pattern 3: The harness compacted the session because the context window
-  // filled. Modern SDKs never surface the overflow error mid-session — they
-  // auto-compact and keep going (observed live: haiku at pre_tokens=204k of a
-  // 200k window emitted compact_boundary and the loop ran forever). The auto
-  // boundary IS the moment context ran out; a manual /compact is a user
-  // action, not exhaustion, and is excluded.
-  if (msg.type === "system" && msg.subtype === "compact_boundary") {
-    return msg.compact_metadata?.trigger !== "manual";
-  }
-
-  return false;
-}
-
 // -------------
-// Claude Log Types (from claude-session-schema)
+// Codon Log Types (from codon-log-schema)
 // -------------
 
-export type ClaudeLogMessage = z.infer<typeof logMessageSchema>;
+export type CodonLogMessage = z.infer<typeof logMessageSchema>;
 
 // -------------
 // Re-export types from schemas for backward compatibility
@@ -436,17 +335,14 @@ export type {
   CodonStartedEvent,
   ErrorEvent,
   FailureReason,
-  FileNode,
   FileTreeUpdatedEvent,
   FileUpdatedEvent,
   HistoryBatchEvent,
   IncompleteCodonEvent,
   InfoEvent,
   ProcessExit,
-  RollbackCodonCheckpointEvent,
   RollbackCompletedEvent,
   RollbackProgressEvent,
-  RollbackRigCleanupEvent,
   RollbackStartedEvent,
   ServerEvent,
   // Event types

@@ -262,7 +262,7 @@ export class TestWSClient {
       // a dead server and a slow boot were indistinguishable, and the failure
       // was always the useless "this test timed out" instead of this method's
       // own diagnostic. Each failed attempt also burned a hard 2s, ~4s per
-      // llm-proxy run even when everything was healthy.
+      // server boot even when everything was healthy.
       maxRetries = 120,
       retryDelay = 250,
       timeout = 10000,
@@ -465,7 +465,10 @@ export class TestWSClient {
     // would double every `getEvents().filter(...).length` count downstream.
     if (response.data.eventHistory && response.data.eventHistory.length > 0) {
       const seen = new Set(this.events.map((e) => e.id));
-      const fresh = response.data.eventHistory.filter((e) => !seen.has(e.id));
+      // Handshake history is newest-first; our event array follows emission
+      // order, including events with identical timestamps. Reverse the history
+      // before prepending it to the live events.
+      const fresh = response.data.eventHistory.filter((e) => !seen.has(e.id)).reverse();
       this.events.unshift(...fresh);
       console.log(
         `${colors.gray}Received ${response.data.eventHistory.length} historical events (${fresh.length} new)${colors.reset}`,
@@ -831,8 +834,6 @@ export interface TestServerConfig {
   executionDir?: string; // Explicit execution directory
   useExecutionFlag?: boolean; // Whether to use --execution flag
   startNew?: boolean; // Force new execution
-  withoutProxy?: boolean; // Run server without proxy (deprecated - proxy is now off by default)
-  proxy?: boolean; // Enable proxy server (proxy is off by default)
   noAutostart?: boolean; // Don't auto-start codons on server launch (useful for capturing early events)
   commandOverride?: {
     // Override the default command (bun server/index.ts)
@@ -841,8 +842,8 @@ export interface TestServerConfig {
   };
   env?: Record<string, string>; // Optional custom environment variables (merged with process.env)
   // Keys DELETED from the child env after merging. Blanking with "" is not
-  // enough for existence-based detectors (CI, GITHUB_ACTIONS, DO_NOT_TRACK):
-  // telemetry treats a set-but-empty var as set. Mirrors launchHankweave.
+  // enough for existence-based checks (CI, GITHUB_ACTIONS): a set-but-empty
+  // var still counts as set. Mirrors launchHankweave.
   unsetEnv?: string[];
   extraArgs?: string[]; // Additional CLI args appended verbatim (mirrors launchHankweave)
 }
@@ -880,13 +881,6 @@ export function startServer(config: TestServerConfig): ChildProcess {
   const args = [...baseArgs, "--config", config.configFile, "--port", String(config.port)];
 
   // Add optional flags
-  if (config.proxy) {
-    args.push("--proxy"); // Enable proxy (proxy is off by default)
-  }
-  if (config.withoutProxy) {
-    args.push("--without-proxy"); // Deprecated - proxy is now off by default
-  }
-
   if (config.useDataFlag && config.dataSourceDir) {
     args.push("--data", config.dataSourceDir);
   }
@@ -1012,13 +1006,13 @@ export interface PreserveResultsConfig {
 export async function preserveTestResults(config: PreserveResultsConfig): Promise<void> {
   console.log(`\n${colors.blue}Preserving test results...${colors.reset}`);
 
-  // Copy the entire runs directory to preserve Claude logs with proper structure
+  // Copy the entire runs directory to preserve codon logs with proper structure
   const runsDir = path.join(config.testDir, ".hankweave/runs");
   if (fs.existsSync(runsDir)) {
     const destRunsDir = path.join(config.testRunDir, "runs");
     copyDirectoryRecursive(runsDir, destRunsDir);
 
-    // Count Claude log files for reporting
+    // Count codon log files for reporting
     let claudeLogCount = 0;
     const countLogs = (dir: string) => {
       const entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -1026,13 +1020,13 @@ export async function preserveTestResults(config: PreserveResultsConfig): Promis
         const fullPath = path.join(dir, entry.name);
         if (entry.isDirectory()) {
           countLogs(fullPath);
-        } else if (entry.name.match(/^codon-.*-claude\.log$/)) {
+        } else if (entry.name.match(/^codon-.*-codon\.log$/)) {
           claudeLogCount++;
         }
       }
     };
     countLogs(destRunsDir);
-    console.log(`  ✓ Copied runs directory with ${claudeLogCount} Claude log files`);
+    console.log(`  ✓ Copied runs directory with ${claudeLogCount} codon log files`);
   }
 
   // Copy state.json

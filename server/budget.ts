@@ -509,23 +509,12 @@ export interface BudgetConfig {
   onExceeded?: OnExceededPolicy;
 }
 
-/**
- * Interface for reporting budget telemetry events.
- * Implemented by TelemetryCollector; injected into Budget to keep it decoupled.
- */
-export interface BudgetTelemetryReporter {
-  reportBudgetSet(data: { codonId: string; limits: BudgetLimits }): void;
-  reportBudgetExceeded(data: { codonId: string; info: BudgetExceededInfo }): void;
-}
-
 export interface BudgetParams {
   config: BudgetConfig;
   executionPlan: ExecutionCodonEntry[];
   logger: Logger;
   /** For continuation runs: prior runs to hydrate spending from. */
   priorRuns?: { runs: Run[]; currentRunId: string };
-  /** Optional telemetry reporter for budget events. */
-  telemetry?: BudgetTelemetryReporter;
 }
 
 export interface BudgetEvents extends Record<string, unknown[]> {
@@ -548,7 +537,6 @@ export interface BudgetEvents extends Record<string, unknown[]> {
 export class Budget extends TypedEventEmitter<BudgetEvents> {
   private readonly budgetConfig: BudgetConfig;
   private readonly logger: Logger;
-  private readonly telemetry?: BudgetTelemetryReporter;
   private executionPlan: ExecutionCodonEntry[];
 
   // Hank-level start time for wall-clock watchdog (offset backwards on resume)
@@ -589,7 +577,6 @@ export class Budget extends TypedEventEmitter<BudgetEvents> {
     this.budgetConfig = params.config;
     this.executionPlan = params.executionPlan;
     this.logger = params.logger;
-    this.telemetry = params.telemetry;
     this.hankStartTime = Date.now();
 
     if (params.priorRuns) {
@@ -753,10 +740,6 @@ export class Budget extends TypedEventEmitter<BudgetEvents> {
 
     this.resolvedLimits.set(String(codonId), limits);
 
-    if (limits.hasLimits()) {
-      this.telemetry?.reportBudgetSet({ codonId: String(codonId), limits });
-    }
-
     // Create BudgetTracker if any limits exist
     const tracker = new BudgetTracker(limits);
     this.activeTrackers.set(String(codonId), tracker);
@@ -766,7 +749,6 @@ export class Budget extends TypedEventEmitter<BudgetEvents> {
       const id = String(codonId);
       this.exceededSnapshots.set(id, info);
       this.emit("exceeded", { codonId: id, info });
-      this.telemetry?.reportBudgetExceeded({ codonId: id, info });
     });
 
     // Wire CostTracker → BudgetTracker for automatic limit tracking
@@ -801,7 +783,6 @@ export class Budget extends TypedEventEmitter<BudgetEvents> {
             };
             this.exceededSnapshots.set(id, info);
             this.emit("exceeded", { codonId: id, info });
-            this.telemetry?.reportBudgetExceeded({ codonId: id, info });
           }
         }
       }, 1000);

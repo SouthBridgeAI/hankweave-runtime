@@ -388,9 +388,8 @@ export class Sentinel {
     // Increment trigger counter for sequencing
     this.triggerNumber++;
 
-    // Always emit sentinel.triggered to the event stream for telemetry.
-    // The reportToWebsocket.triggers config only controls whether the TUI/client sees it,
-    // but telemetry always needs trigger data for analytics.
+    // Always emit sentinel.triggered to the event stream.
+    // The reportToWebsocket.triggers config only controls whether the TUI/client sees it.
     if (this.sendEventToServer) {
       this.sendEventToServer({
         id: EventId(generateId()),

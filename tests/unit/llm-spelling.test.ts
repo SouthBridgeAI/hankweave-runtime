@@ -14,6 +14,7 @@
  */
 
 import { describe, expect, test } from "bun:test";
+import { selectHarness } from "../../server/harness/dispatch";
 import { PiModelCheck } from "../../server/harness/pi/model-check";
 import { codonHarnesses, modelHarnesses, sentinelHarnesses } from "../../server/harnesses";
 import { type HarnessModelCheck, type ModelCheck, Models } from "../../server/llm/index";
@@ -22,7 +23,6 @@ import { bundledCatalogSnapshot } from "../../server/llm/internal/catalog-store"
 import type { ModelInfo } from "../../server/llm/internal/models-dev-schema";
 import { formerShortcutHint } from "../../server/llm/internal/name-hints";
 import { parseSpelling } from "../../server/llm/internal/spelling";
-import { runsOnClaudeAgentSdk, selectHarness } from "../../server/provider-ids";
 
 // === Fixture catalog and harnesses ===
 
@@ -79,11 +79,16 @@ function fakeHarness(
   };
 }
 
+// Stage 0 is harness-agnostic: a second codon harness in front of Pi (the
+// shape the removed Claude Agent SDK had) keeps routing order and the
+// multi-harness messages covered.
+const runsOnFirstParty = (provider: string, modelId: string) =>
+  provider === "anthropic" || (provider === "amazon-bedrock" && /(^|\.)anthropic\./i.test(modelId));
 const CLAUDE = fakeHarness(
   "claude-agent-sdk",
   "the Claude Agent SDK",
   ["anthropic", "amazon-bedrock"],
-  runsOnClaudeAgentSdk,
+  runsOnFirstParty,
 );
 const PI = fakeHarness("pi", "Pi", [
   "anthropic",
@@ -624,8 +629,13 @@ describe("Models.check — class messages over the bundled catalog", () => {
       kind: "no-provider",
       message:
         `Model 'claude-sonnet-5-5' has no provider. ${RULE} ` +
-        "Ids with this name: anthropic/claude-sonnet-5-5, opencode/claude-sonnet-5-5.",
-      suggestions: ["anthropic/claude-sonnet-5-5", "opencode/claude-sonnet-5-5"],
+        "Ids with this name: anthropic/claude-sonnet-5-5, azure/claude-sonnet-5-5, opencode/claude-sonnet-5-5.",
+      // azure: pi 1.x renamed azure-openai-responses to azure, the id models.dev uses.
+      suggestions: [
+        "anthropic/claude-sonnet-5-5",
+        "azure/claude-sonnet-5-5",
+        "opencode/claude-sonnet-5-5",
+      ],
       stage: "name",
     });
   });
@@ -653,9 +663,7 @@ describe("Models.check — class messages over the bundled catalog", () => {
     expect(result.kind).toBe("unrunnable-provider");
     expect(result.stage).toBe("name");
     expect(result.suggestions[0]).toBe("zai/glm-5.2");
-    expect(result.message).toStartWith(
-      "'zhipuai' is not a provider hankweave can run (the Claude Agent SDK runs anthropic, amazon-bedrock; Pi runs ",
-    );
+    expect(result.message).toStartWith("'zhipuai' is not a provider hankweave can run (Pi runs ");
     expect(result.message).toContain("The same model id is listed by: zai/glm-5.2");
   });
 

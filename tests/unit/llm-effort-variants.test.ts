@@ -154,7 +154,7 @@ describe("round-5 review fixes", () => {
       {},
       {
         harnesses: {
-          codon: [harnesses.codon[0] as HarnessModelCheck, literal],
+          codon: [literal],
           sentinel: harnesses.sentinel,
         },
         bundledOnly: true,

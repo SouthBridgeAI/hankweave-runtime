@@ -5,7 +5,7 @@
  */
 
 // Re-export types from event schemas for backward compatibility
-export type { ClientCommand, ServerEvent } from "../schemas/event-schemas.js";
+export type { ServerEvent } from "../schemas/event-schemas.js";
 export {
   extractMessageContext,
   getMessageType,

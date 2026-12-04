@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { findExecutionDirs, hashDataSource } from "./data-hasher.js";
 import { removeEmptyExecutionDirectory, removeExecutionContents } from "./execution-cleanup.js";
 import { ExecutionLayout } from "./execution-layout.js";
+import { isNonInteractive } from "./execution-setup.js";
 import { RuntimeLock, RuntimeLockHeldError } from "./runtime-lock.js";
 import { formatSize, getDirectorySize } from "./utils.js";
 
@@ -69,8 +70,16 @@ export class CleanupCommand {
         }
       }
 
-      // Get confirmation
+      // Get confirmation: only from a person at a terminal. Without one (a pipe,
+      // CI, --headless scripts) cleanup refuses rather than waiting on stdin.
       if (!this.options.skipConfirmation) {
+        if (isNonInteractive()) {
+          const message =
+            "Cleanup needs confirmation and there is no terminal to ask on. Rerun with --yes to remove it.";
+          console.error(`\n❌ ${message}`);
+          result.errors.push(message);
+          return result;
+        }
         const confirmed = await this.getConfirmation();
         if (!confirmed) {
           console.log("\n❌ Cleanup cancelled by user");

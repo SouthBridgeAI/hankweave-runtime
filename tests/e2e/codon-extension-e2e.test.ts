@@ -364,7 +364,7 @@ describe("Codon Extension E2E Test", () => {
     // ==========================================
     const runId = currentRun.runId;
     const logDir = path.join(executionPath, ".hankweave/runs", runId);
-    const logPath = path.join(logDir, "extending-codon-claude.log");
+    const logPath = path.join(logDir, "extending-codon-codon.log");
 
     expect(fs.existsSync(logPath)).toBe(true);
     const logContent = fs.readFileSync(logPath, "utf-8");
@@ -424,12 +424,7 @@ describe("Codon Extension E2E Test", () => {
     expect(state.runs.length).toBe(1);
     const currentRun = state.runs[0];
     const runId = currentRun.runId;
-    const logPath = path.join(
-      executionPath,
-      ".hankweave/runs",
-      runId,
-      "extending-codon-claude.log",
-    );
+    const logPath = path.join(executionPath, ".hankweave/runs", runId, "extending-codon-codon.log");
 
     const logContent = fs.readFileSync(logPath, "utf-8");
     const logLines = logContent.trim().split("\n");

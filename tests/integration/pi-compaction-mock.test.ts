@@ -22,8 +22,9 @@
  *                         every iteration's work completed.
  *   default (off)      -> no compaction traffic EVER despite the same
  *                         steering; the mock then serves the provider's
- *                         context_length_exceeded 400, which terminates the
- *                         loop through isContextExceeded Pattern 2.
+ *                         context_length_exceeded 400; pi's own detector
+ *                         recognises it, the harness stamps the error result
+ *                         context_overflow, and the loop terminates.
  */
 import { afterAll, describe, expect, test } from "bun:test";
 import * as fs from "node:fs";
@@ -213,7 +214,7 @@ function writeHank(hankDir: string, opts: { autoCompact?: boolean }): string {
   return configPath;
 }
 
-/** Collect gen iteration logs (gen-N-claude.log) under the execution dir. */
+/** Collect gen iteration logs (gen-N-codon.log) under the execution dir. */
 function readGenLogs(hankDir: string): Map<number, string> {
   const logs = new Map<number, string>();
   const walk = (dir: string): void => {
@@ -221,7 +222,7 @@ function readGenLogs(hankDir: string): Map<number, string> {
       const p = path.join(dir, entry.name);
       if (entry.isDirectory()) walk(p);
       else {
-        const m = /^gen-(\d+)-claude\.log$/.exec(entry.name);
+        const m = /^gen-(\d+)-codon\.log$/.exec(entry.name);
         if (m) logs.set(Number(m[1]), fs.readFileSync(p, "utf-8"));
       }
     }
@@ -314,7 +315,7 @@ describe("pi compaction on/off against a local mock provider", () => {
     }
 
     // The LAST iteration's log carries the translated compact_boundary
-    // (isContextExceeded Pattern 3) — and it stopped the loop: history
+    // (isContextExceeded's compaction shape) — and it stopped the loop: history
     // estimation is deterministic, so this lands within four iterations.
     expect(genCodons.length).toBeLessThanOrEqual(4);
     const lastIndex = genCodons.length - 1;
@@ -341,7 +342,8 @@ describe("pi compaction on/off against a local mock provider", () => {
       expect(log).not.toContain('"compact_boundary"');
     }
 
-    // The overflow iteration completed via Pattern 2 and terminated the loop.
+    // The overflow iteration completed via the stamped error result and
+    // terminated the loop.
     const run = state.runs[0];
     expect(run?.status).toBe("completed");
     const genCodons = run?.codons.filter((c) => c.codonId.startsWith("gen#")) ?? [];

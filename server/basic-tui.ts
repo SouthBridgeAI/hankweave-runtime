@@ -1,5 +1,4 @@
 import type { HankweaveRuntime } from "./hankweave-runtime.js";
-import { isFirstSuccess, markFirstSuccess } from "./telemetry/telemetry-identity.js";
 import type { BudgetSummaryData } from "./types/budget-types.js";
 import type {
   CheckpointListEvent,
@@ -340,16 +339,6 @@ export class BasicTUI {
         lines.push(this.outputDirectory);
       } else if (this.agentRootPath) {
         lines.push(this.agentRootPath);
-      }
-
-      // First success star nudge
-      if (isFirstSuccess()) {
-        markFirstSuccess();
-        lines.push("");
-        lines.push(`${COLORS.dim}${"─ ".repeat(35)}${COLORS.reset}`);
-        lines.push(
-          `If Hankweave is useful, drop a star: ${COLORS.cyan}https://github.com/SouthBridgeAI/hankweave-runtime${COLORS.reset}`,
-        );
       }
     } else if (outcome === "failure") {
       // Codon failure

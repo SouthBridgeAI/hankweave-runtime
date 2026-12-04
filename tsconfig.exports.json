@@ -10,7 +10,9 @@
     "emitDeclarationOnly": true,
     "outDir": "./dist",
     "declarationDir": "./dist",
-    "types": []
+    // Bun's and Node's types by name (as tsconfig.json): they used to arrive only
+    // through srvx 0.10's own .d.ts files, which srvx 1 no longer references.
+    "types": ["bun"]
   },
   "include": [
     "server/exports/**/*.ts",

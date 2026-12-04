@@ -46,7 +46,7 @@ describe("resolveSettings - Integration Tests", () => {
     // Should have default values
     expect(result.port).toBe(0); // Default is dynamic port allocation;
     expect(result.autostart).toBe(true);
-    expect(result.withoutProxy).toBe(true); // Proxy is off by default
+    expect(result.showCosts).toBe(false); // Off by default
   });
 
   test("merges runtime config file (layer 2)", () => {
@@ -101,13 +101,13 @@ describe("resolveSettings - Integration Tests", () => {
   test("merges environment variables (layer 4)", () => {
     process.env.HANKWEAVE_RUNTIME_PORT = "9000";
     process.env.HANKWEAVE_RUNTIME_MODEL = "anthropic/claude-opus-4-6";
-    process.env.HANKWEAVE_RUNTIME_WITHOUT_PROXY = "true";
+    process.env.HANKWEAVE_RUNTIME_SHOW_COSTS = "true";
 
     const result = resolveSettings();
 
     expect(result.port).toBe(9000);
     expect(result.model).toBe("anthropic/claude-opus-4-6");
-    expect(result.withoutProxy).toBe(true);
+    expect(result.showCosts).toBe(true);
   });
 
   test("merges CLI arguments (layer 5)", () => {
@@ -115,13 +115,13 @@ describe("resolveSettings - Integration Tests", () => {
       cliArgs: {
         port: 9999,
         model: "anthropic/claude-opus-4-6",
-        anthropicBaseUrl: "https://custom.api.com",
+        idleTimeout: 42,
       },
     });
 
     expect(result.port).toBe(9999);
     expect(result.model).toBe("anthropic/claude-opus-4-6");
-    expect(result.anthropicBaseUrl).toBe("https://custom.api.com");
+    expect(result.idleTimeout).toBe(42);
   });
 
   test("shimIdleTimeout flows through CLI args to resolved config", () => {
@@ -227,7 +227,7 @@ describe("resolveSettings - Integration Tests", () => {
 
     expect(result.port).toBe(8080); // Runtime config wins
     expect(result.autostart).toBe(false); // Runtime config wins
-    expect(result.withoutProxy).toBe(true); // Default (proxy off by default, not overridden)
+    expect(result.showCosts).toBe(false); // Default (not overridden)
   });
 
   test("all 5 layers work together with correct precedence", () => {
@@ -239,7 +239,7 @@ describe("resolveSettings - Integration Tests", () => {
         port: 8080,
         model: "anthropic/claude-sonnet-4-6",
         autostart: false,
-        logParsingInterval: 2000,
+        outputDirectory: "/tmp/runtime-output",
       }),
     );
 
@@ -266,7 +266,7 @@ describe("resolveSettings - Integration Tests", () => {
 
     // Layer 4: Environment variables
     process.env.HANKWEAVE_RUNTIME_PORT = "9000"; // Override runtime config
-    process.env.HANKWEAVE_RUNTIME_WITHOUT_PROXY = "true";
+    process.env.HANKWEAVE_RUNTIME_SHOW_COSTS = "true";
 
     // Layer 5: CLI arguments
     const result = resolveSettings({
@@ -274,7 +274,7 @@ describe("resolveSettings - Integration Tests", () => {
       hankPath,
       cliArgs: {
         port: 9999, // Override everything
-        anthropicBaseUrl: "https://custom.api.com",
+        idleTimeout: 42,
       },
     });
 
@@ -282,10 +282,10 @@ describe("resolveSettings - Integration Tests", () => {
     expect(result.port).toBe(9999); // CLI (layer 5) wins
     expect(result.model).toBe("anthropic/claude-opus-4-6"); // Hank (layer 3) wins over runtime
     expect(result.autostart).toBe(false); // Runtime (layer 2)
-    expect(result.withoutProxy).toBe(true); // Env (layer 4)
-    expect(result.anthropicBaseUrl).toBe("https://custom.api.com"); // CLI (layer 5)
+    expect(result.showCosts).toBe(true); // Env (layer 4)
+    expect(result.idleTimeout).toBe(42); // CLI (layer 5)
     expect(result.dataHashTimeLimit).toBe(15000); // Hank (layer 3)
-    expect(result.logParsingInterval).toBe(2000); // Runtime (layer 2)
+    expect(result.outputDirectory).toBe("/tmp/runtime-output"); // Runtime (layer 2)
   });
 
   test("handles nested sentinel config merge across layers", () => {
