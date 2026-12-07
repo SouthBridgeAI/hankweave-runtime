@@ -37,7 +37,7 @@ const BUNDLED_DATA: Record<string, Omit<BundledPackage, "files"> & { licenseFile
     version: "catalog snapshot (server/llm/internal/models-dev-data.json)",
     license: "MIT",
     homepage: "https://github.com/anomalyco/models.dev",
-    licenseFile: "licenses/models.dev-LICENSE",
+    licenseFile: "licenses/models.dev-LICENSE.md",
   },
 };
 
