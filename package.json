@@ -1,6 +1,6 @@
 {
   "name": "hankweave",
-  "version": "0.14.2",
+  "version": "0.15.0",
   "description": "Orchestration runtime for antibrittle agentic workflows",
   "author": {
     "name": "Southbridge AI",
@@ -33,6 +33,7 @@
   "files": [
     "dist",
     "!dist/index.js.map",
+    "harnesses",
     "schemas",
     "NOTICE"
   ],

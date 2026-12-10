@@ -18,8 +18,21 @@
 
 import fs from "node:fs";
 import path from "node:path";
+import type { TestedDoor } from "../server/harness/acp/tested.js";
 
 const ROOT = path.resolve(import.meta.dir, "..");
+
+/**
+ * The env var the runner sets for a suite that `certifies` a door: the path
+ * where the suite writes the DoorReport of the adapter it installed.
+ */
+export const DOOR_REPORT_ENV = "HANKWEAVE_TEST_DOOR_REPORT";
+
+/** What a certifying suite installed: the versions its tested.json entry records. */
+export type DoorReport = Pick<TestedDoor, "adapter" | "agentSdk" | "agent" | "acpProtocol"> & {
+  /** The door's harness id. */
+  door: string;
+};
 
 /**
  * Cost/isolation classes, cheapest first. Tiers are the unit CI selects on.
@@ -106,6 +119,16 @@ export interface SuiteSpec {
    * until remeasured.
    */
   estCostUsd: number;
+  /**
+   * The ACP door (harness id) this suite certifies. After a run in which
+   * every suite certifying a door passed with no skipped test, the runner
+   * rewrites that door's entry in harnesses/tested.json from what the suites
+   * installed (scripts/test-suite.ts, certifyDoors), so the new last-tested
+   * versions are committed with the run that verified them. A certifying
+   * suite writes its install's versions to $HANKWEAVE_TEST_DOOR_REPORT
+   * (tests/utils/claude-code-door.ts).
+   */
+  certifies?: string;
 }
 
 /**
@@ -127,6 +150,9 @@ export const PROVIDER_KEY_ENV_VARS = [
   // variable (and through ANTHROPIC_API_KEY itself) — they buy calls too.
   "ANTHROPIC_OAUTH_TOKEN",
   "ANTHROPIC_AUTH_TOKEN",
+  // Claude Code's subscription token (`claude setup-token`), read by the
+  // claude-code door's agent from its environment.
+  "CLAUDE_CODE_OAUTH_TOKEN",
   "OPENAI_API_KEY",
   "GEMINI_API_KEY",
   "GOOGLE_API_KEY",
@@ -353,6 +379,32 @@ export const SUITES: SuiteSpec[] = [
     perTestTimeoutMs: 300_000,
     suiteTimeoutSeconds: 900,
     estSeconds: 30,
+    estCostUsd: 0,
+  },
+  {
+    id: "e2e-harness-resume-refusal",
+    tier: "e2e-offline",
+    files: ["tests/e2e/harness-resume-refusal-e2e.test.ts"],
+    description:
+      "An execution started on the default harness (pi), interrupted mid-codon, refuses to " +
+      "resume with --harness on another (a custom ACP harness over tests/utils/mock-acp-agent.ts), " +
+      "and still resumes on the harness it started on (spec 73). Real CLI against the local " +
+      "mock provider — keyless.",
+    failureMeans:
+      "A resumed execution no longer keeps its harnesses: the plan stopped pinning each codon's " +
+      "harness (pinCodonHarnesses in server/index.ts), the startup check stopped refusing a " +
+      "change (assertHarnessesUnchanged in server/hankweave-runtime.ts), or the refusal's message " +
+      "or exit code changed. Left unrefused, such a resume splits the plan across harnesses and " +
+      "fails at the first continuation that crosses.",
+    suspects: [
+      "server/execution-planner.ts",
+      "server/hankweave-runtime.ts",
+      "server/index.ts",
+      "server/harness/dispatch.ts",
+    ],
+    perTestTimeoutMs: 300_000,
+    suiteTimeoutSeconds: 900,
+    estSeconds: 15,
     estCostUsd: 0,
   },
   {
@@ -770,7 +822,188 @@ export const SUITES: SuiteSpec[] = [
     estCostUsd: 0,
   },
 
+  // ── e2e-live: the Claude Code door (ACP) ────────────────────────────
+  // Each installs the adapter tested.json pins (~460 MB, npm) into a temp
+  // cache dir once per file, then runs real codons through the real CLI on
+  // claude-haiku-4-5. Together with e2e-claude-code-mock-endpoint they
+  // certify the door: a run where all of them pass rewrites
+  // harnesses/tested.json.
+  {
+    id: "e2e-claude-code-sessions",
+    tier: "e2e-live",
+    files: ["tests/e2e/claude-code-sessions-e2e.test.ts"],
+    description:
+      "Claude Code door, live: the pinned install is what `harness list` and `--validate` find " +
+      "(model check: initialize, --cli --version, session/new, auth status), and fresh / " +
+      "continue-previous / fresh codons get a new session id, keep the id and the context, " +
+      "and bill each turn once.",
+    failureMeans:
+      "The claude-code door's session contract broke against the real adapter: install " +
+      "resolution, the model check, session/new vs session/resume, the session's home inside " +
+      "the execution, or per-codon billing of a resumed session (total_cost_usd is cumulative). " +
+      "Check the adapter version first: a new tested.json pin or Claude Code release can move it.",
+    suspects: [
+      "server/harness/acp/process-manager.ts",
+      "server/harness/acp/model-check.ts",
+      "server/harness/acp/resolve.ts",
+      "server/harness/acp/install.ts",
+    ],
+    certifies: "claude-code",
+    needsEnv: ANTHROPIC,
+    perTestTimeoutMs: 400_000,
+    suiteTimeoutSeconds: 900,
+    // Measured 2026-12-02 (door-cert-2): 51s, $0.022 — three haiku turns
+    // (~22k-token Claude Code prompt each, the first a cache write).
+    estSeconds: 50,
+    estCostUsd: 0.03,
+  },
+  {
+    id: "e2e-claude-code-exhaustion",
+    tier: "e2e-live",
+    files: ["tests/e2e/claude-code-exhaustion-e2e.test.ts"],
+    description:
+      "Claude Code door at the real 200k window: compaction OFF (default) — a ~250k-token " +
+      "prompt is refused and terminates a contextExceeded loop with no compact_boundary; " +
+      "autoCompact ON — Claude Code compacts (shrunk window via codon env) and an " +
+      "iterationLimit loop runs through it.",
+    failureMeans:
+      "The live exhaustion shapes drifted: Claude Code's 'Prompt is too long' result, the " +
+      "door's DISABLE_AUTO_COMPACT default, or compact_boundary on autoCompact. If " +
+      "e2e-claude-code-mock-endpoint is green, the real API or Claude Code changed — re-probe " +
+      "before touching runtime code.",
+    suspects: [
+      "server/harness/acp/door.ts",
+      "server/harness/acp/process-manager.ts",
+      "server/harness/acp/translation.ts",
+      "server/codon-runner.ts",
+    ],
+    certifies: "claude-code",
+    needsEnv: ANTHROPIC,
+    perTestTimeoutMs: 420_000,
+    suiteTimeoutSeconds: 1200,
+    // Measured: 109s, $0.16. Test 1's refused prompt is unbilled; test 2's
+    // three growing turns and Claude Code's compaction call are most of it.
+    estSeconds: 115,
+    estCostUsd: 0.2,
+  },
+  {
+    id: "e2e-claude-code-extension",
+    tier: "e2e-live",
+    files: ["tests/e2e/claude-code-extension-e2e.test.ts"],
+    description:
+      "Claude Code door, live: exhaustWithPrompt extends a codon by resuming its session " +
+      "(maxExtensions), without re-processing or double-billing earlier turns.",
+    failureMeans:
+      "Codon extension on the claude-code door broke: the extension's session/resume, the " +
+      "appended codon log, or cost accounting across resumed attempts.",
+    suspects: ["server/harness/acp/process-manager.ts", "server/codon-runner.ts"],
+    certifies: "claude-code",
+    needsEnv: ANTHROPIC,
+    perTestTimeoutMs: 600_000,
+    suiteTimeoutSeconds: 1200,
+    // Measured: 59s, $0.038 — three turns with a Write each, the final codon.
+    estSeconds: 60,
+    estCostUsd: 0.05,
+  },
+  {
+    id: "e2e-claude-code-teardown",
+    tier: "e2e-live",
+    files: ["tests/e2e/claude-code-teardown-e2e.test.ts"],
+    description:
+      "Claude Code door, live: codon.forceStop mid tool call cancels the turn and leaves no " +
+      "adapter, Claude Code or tool process behind; an invalid API key fails the codon as a " +
+      "permanent error and tears the adapter down.",
+    failureMeans:
+      "The door's kill or error teardown leaks processes or hangs: session/cancel → stdin → " +
+      "SIGTERM → SIGKILL of the process group, or the failure classification of Claude Code's " +
+      "authentication error.",
+    suspects: [
+      "server/harness/acp/process-manager.ts",
+      "server/harness/acp/connection.ts",
+      "server/harness/failure-classification.ts",
+    ],
+    certifies: "claude-code",
+    needsEnv: ANTHROPIC,
+    perTestTimeoutMs: 300_000,
+    suiteTimeoutSeconds: 900,
+    // Measured: 38s, $0.011 — one turn before the stop; the invalid key is free.
+    estSeconds: 40,
+    estCostUsd: 0.02,
+  },
+  {
+    id: "e2e-claude-code-bedrock",
+    tier: "e2e-live",
+    files: ["tests/e2e/claude-code-bedrock-e2e.test.ts"],
+    description:
+      "Claude Code door on Amazon Bedrock: amazon-bedrock/us.anthropic.claude-haiku-4-5-" +
+      "20251001-v1:0 with the AWS key pair only (no Anthropic key, ~/.aws hidden), a headless " +
+      "tool call included.",
+    failureMeans:
+      "Bedrock on the claude-code door broke: CLAUDE_CODE_USE_BEDROCK from the door, the model " +
+      "taking effect through _meta options.model, or headless tool use on Bedrock. Check the " +
+      "key pair hasn't expired before suspecting code.",
+    suspects: ["server/harness/acp/door.ts", "server/harness/acp/model-check.ts"],
+    certifies: "claude-code",
+    needsEnv: ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"],
+    perTestTimeoutMs: 400_000,
+    suiteTimeoutSeconds: 900,
+    // Measured: 29-36s, $0.032 — one turn with a Write. Billed to AWS.
+    estSeconds: 40,
+    estCostUsd: 0.04,
+  },
+  {
+    id: "e2e-claude-code-subscription",
+    tier: "e2e-live",
+    files: ["tests/e2e/claude-code-subscription-e2e.test.ts"],
+    description:
+      "Claude Code door on a Claude subscription: CLAUDE_CODE_OAUTH_TOKEN (from `claude " +
+      "setup-token`) alone, with every Anthropic key and endpoint unset, passes the startup " +
+      "check and runs a codon.",
+    failureMeans:
+      "The subscription route to the claude-code door broke: the token didn't reach Claude " +
+      "Code, or the adapter's auth status stopped counting it. Tokens last a year: check the " +
+      "CLAUDE_CODE_OAUTH_TOKEN secret hasn't expired (scripts/sync-claude-oauth-token.ts " +
+      "replaces it) before suspecting code.",
+    suspects: ["server/harness/acp/door.ts", "server/harness/acp/model-check.ts"],
+    needsEnv: ["CLAUDE_CODE_OAUTH_TOKEN"],
+    perTestTimeoutMs: 400_000,
+    suiteTimeoutSeconds: 900,
+    // One short Haiku turn. Claude Code still reports an estimated cost, which the
+    // runner meters; the subscription is what pays, not an API account.
+    estSeconds: 40,
+    estCostUsd: 0.01,
+  },
+
   // ── e2e-heavy ───────────────────────────────────────────────────────
+  {
+    id: "e2e-claude-code-mock-endpoint",
+    // Heavy, not live: $0 and keyless (a local mock Anthropic endpoint through
+    // ANTHROPIC_BASE_URL, a fake key), but it downloads the pinned adapter
+    // from the npm registry (~460 MB).
+    tier: "e2e-heavy",
+    files: ["tests/e2e/claude-code-mock-endpoint-e2e.test.ts"],
+    description:
+      "The real Claude Code adapter and binary against a local mock Anthropic endpoint: a codon " +
+      "end to end (SSE, usage, cost, log), the prompt-too-long 400 in a contextExceeded loop, " +
+      "compaction on/off on the same overflow, the idle watchdog on a stalled stream, and a " +
+      "provider error's text reaching the codon's failure.",
+    failureMeans:
+      "The claude-code door's live path broke offline. Check whether the assertion is about " +
+      "what the mock RECEIVED (our side: env, model, base URL) or what Claude Code SURFACED " +
+      "(their side: a new adapter or Claude Code changed its error, retry or compaction " +
+      "behaviour). ACP wiring alone is covered by process-manager-contract (integration).",
+    suspects: [
+      "server/harness/acp/process-manager.ts",
+      "server/harness/acp/translation.ts",
+      "server/harness/acp/door.ts",
+    ],
+    certifies: "claude-code",
+    perTestTimeoutMs: 300_000,
+    suiteTimeoutSeconds: 900,
+    // Measured: 83s (six server boots on one install).
+    estSeconds: 85,
+    estCostUsd: 0,
+  },
   {
     id: "e2e-model-override",
     tier: "e2e-heavy",

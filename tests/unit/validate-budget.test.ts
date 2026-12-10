@@ -1,6 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import type { Codon, CodonConfig } from "../../server/config.js";
 import { computeBudgetWarnings } from "../../server/config.js";
+import { configureAcpHarnesses } from "../../server/harness/acp/door.js";
 import { renderBudgetResolutionTable } from "../../server/validate-budget.js";
 
 function makeCodon(
@@ -253,6 +254,45 @@ describe("computeBudgetWarnings", () => {
     const warnings = computeBudgetWarnings(undefined, [makeLoop("l", [codon], { maxDollars: 2 })]);
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain("listed at $0 per token");
+  });
+
+  describe("W11: plain ACP harness budget warning", () => {
+    afterEach(() => configureAcpHarnesses({}));
+
+    function withHarness(codon: CodonConfig, harness: string): CodonConfig {
+      return { ...(codon as Codon), harness };
+    }
+
+    test("warns when a dollar or token budget applies to a plain custom ACP door", () => {
+      configureAcpHarnesses({
+        custom: { "codex-acp": { command: ["codex-acp"], providers: ["openai"] } },
+      });
+      const capped = withHarness(makeCodon("a", { maxDollars: 1 }), "codex-acp");
+      const warnings = computeBudgetWarnings(undefined, [capped]);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain("ACP harness 'codex-acp'");
+      expect(warnings[0]).toContain("will not be stopped mid-codon");
+      expect(warnings[0]).toContain("at codon boundaries");
+
+      // Global CLI ceiling also triggers the warning.
+      const plain = withHarness(makeCodon("b"), "codex-acp");
+      expect(computeBudgetWarnings(undefined, [plain], { ceilingMaxDollars: 5 })).toHaveLength(1);
+
+      // Token caps trigger it too.
+      const tokCapped = withHarness(makeCodon("c", { maxOutputTokens: 2000 }), "codex-acp");
+      expect(computeBudgetWarnings(undefined, [tokCapped])).toHaveLength(1);
+    });
+
+    test("silent when no dollar/token cap applies, or for claude-code and pi", () => {
+      configureAcpHarnesses({
+        custom: { "codex-acp": { command: ["codex-acp"], providers: ["openai"] } },
+      });
+      const noCap = withHarness(makeCodon("a"), "codex-acp");
+      const timeOnly = withHarness(makeCodon("b", { maxTimeSeconds: 60 }), "codex-acp");
+      const claudeCode = withHarness(makeCodon("c", { maxDollars: 1 }), "claude-code");
+      const onPi = withHarness(makeCodon("d", { maxDollars: 1 }), "pi");
+      expect(computeBudgetWarnings(undefined, [noCap, timeOnly, claudeCode, onPi])).toEqual([]);
+    });
   });
 });
 

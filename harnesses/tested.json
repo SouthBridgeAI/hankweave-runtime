@@ -1,0 +1,24 @@
+{
+  "claude-code": {
+    "acpProtocol": 1,
+    "adapter": {
+      "package": "@agentclientprotocol/claude-agent-acp",
+      "version": "0.114.0"
+    },
+    "agent": {
+      "name": "Claude Code",
+      "version": "2.1.333"
+    },
+    "agentSdk": "0.3.333",
+    "date": "2026-12-02",
+    "hankweave": "0.13.4",
+    "suites": [
+      "e2e-claude-code-bedrock",
+      "e2e-claude-code-exhaustion",
+      "e2e-claude-code-extension",
+      "e2e-claude-code-mock-endpoint",
+      "e2e-claude-code-sessions",
+      "e2e-claude-code-teardown"
+    ]
+  }
+}

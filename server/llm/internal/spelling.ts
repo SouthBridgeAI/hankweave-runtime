@@ -1,4 +1,4 @@
-import { PI_HARNESS } from "../../provider-ids.js";
+import { OMP_HARNESS, PI_HARNESS } from "../../provider-ids.js";
 import type { HarnessModelCheck, ModelFailureKind, ModelUse } from "../types.js";
 import type { CatalogIndex } from "./catalog-index.js";
 import type { ModelInfo } from "./models-dev-schema.js";
@@ -39,6 +39,9 @@ export interface SpellingContext {
 }
 
 const PI_PREFIX = `${PI_HARNESS}/`;
+
+/** pi itself, or omp standing in for it: the harnesses a "pi/" spelling may run on. */
+const isPi = (h: HarnessModelCheck) => h.harness === PI_HARNESS || h.harness === OMP_HARNESS;
 const MAX_LISTED_PROVIDERS = 12;
 
 const idOf = (row: Pick<ModelInfo, "providerId" | "modelId">) => `${row.providerId}/${row.modelId}`;
@@ -147,7 +150,7 @@ function noProvider(spelling: string, ctx: SpellingContext): SpellingFailure {
 
 /** Class I: "pi/<model>" with no provider. */
 function piWithoutProvider(spelling: string, rest: string, ctx: SpellingContext): SpellingFailure {
-  const pi = ctx.harnesses.find((h) => h.harness === PI_HARNESS);
+  const pi = ctx.harnesses.find(isPi);
   const same = sameIdRows(ctx.index, rest)
     .filter((row) => pi?.runs(row.providerId, row.modelId))
     .map((row) => `${PI_PREFIX}${idOf(row)}`)
@@ -291,9 +294,7 @@ function parseQualified(
       `Model '${spelling}' needs both a provider and a model id. Write models as '<provider>/<model>'.`,
     );
   }
-  const harnesses = piForced
-    ? ctx.harnesses.filter((h) => h.harness === PI_HARNESS)
-    : ctx.harnesses;
+  const harnesses = piForced ? ctx.harnesses.filter(isPi) : ctx.harnesses;
   const q: Qualified = { spelling, provider, modelId, prefix: piForced ? PI_PREFIX : "" };
   const failure = providerFailure(q, ctx, harnesses) ?? modelCaseFailure(q, ctx, harnesses);
   if (failure) return failure;

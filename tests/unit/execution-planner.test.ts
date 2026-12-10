@@ -1,8 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import {
+  assertHarnessesUnchanged,
   checkpointPatternsThrough,
   type ExecutionCodonEntry,
   ExecutionPlanner,
+  harnessChanges,
+  pinCodonHarnesses,
 } from "../../server/execution-planner.js";
 import { CodonId, RunId, SessionId } from "../../server/types/branded-types.js";
 import type { CodonExecution, Run } from "../../server/types/state-types.js";
@@ -1052,5 +1055,64 @@ describe("checkpointPatternsThrough", () => {
   test("a codon missing from the plan is null, not an empty set", () => {
     expect(checkpointPatternsThrough(plan, CodonId("nope"), true)).toBeNull();
     expect(checkpointPatternsThrough([], CodonId("transform"), true)).toBeNull();
+  });
+});
+
+describe("resuming on the harnesses a plan records", () => {
+  const hank = (): CodonConfig[] => [
+    createCodon("setup", "Setup"),
+    createLoop("l", "Loop", [createCodon("a", "A")], { type: "iterationLimit", limit: 3 }),
+    { ...createCodon("z", "Z"), continuationMode: "continue-previous" },
+  ];
+  /** The plan a run started with `harness` saves after the loop's first iteration completed. */
+  const savedPlan = (harness: string): ExecutionCodonEntry[] => {
+    const planner = new ExecutionPlanner(pinCodonHarnesses(hank(), harness));
+    return planner.expandNextIteration({
+      currentPlan: planner.buildInitialPlan(),
+      completedCodonId: CodonId("a#0"),
+    });
+  };
+
+  test("the same harness resumes, loop iterations included", () => {
+    expect(savedPlan("pi").map((e) => [e.codonId, e.codon.harness])).toEqual([
+      ["setup", "pi"],
+      ["a#0", "pi"],
+      ["a#1", "pi"],
+      ["z", "pi"],
+    ]);
+    expect(() =>
+      assertHarnessesUnchanged(savedPlan("pi"), pinCodonHarnesses(hank(), "pi"), "x"),
+    ).not.toThrow();
+  });
+
+  test("another harness is refused, naming every planned codon it would move", () => {
+    expect(harnessChanges(savedPlan("alpha"), pinCodonHarnesses(hank(), "beta"))).toEqual(
+      ["setup", "a#0", "a#1", "z"].map((id) => ({
+        codonId: CodonId(id),
+        was: "alpha",
+        now: "beta",
+      })),
+    );
+    expect(() =>
+      assertHarnessesUnchanged(savedPlan("alpha"), pinCodonHarnesses(hank(), "beta"), "x"),
+    ).toThrow("alpha → beta: setup, a#0, a#1, z");
+  });
+
+  test("one codon's own harness changing is refused too", () => {
+    const edited = hank();
+    edited[1] = createLoop("l", "Loop", [{ ...createCodon("a", "A"), harness: "claude-code" }], {
+      type: "iterationLimit",
+      limit: 3,
+    });
+    expect(harnessChanges(savedPlan("pi"), pinCodonHarnesses(edited, "pi"))).toEqual([
+      { codonId: CodonId("a#0"), was: "pi", now: "claude-code" },
+      { codonId: CodonId("a#1"), was: "pi", now: "claude-code" },
+    ]);
+  });
+
+  test("a plan that recorded no harnesses, or codons the hank no longer has, are not refused", () => {
+    const unrecorded = new ExecutionPlanner(hank()).buildInitialPlan();
+    expect(harnessChanges(unrecorded, pinCodonHarnesses(hank(), "omp"))).toEqual([]);
+    expect(harnessChanges(savedPlan("pi"), pinCodonHarnesses([], "omp"))).toEqual([]);
   });
 });

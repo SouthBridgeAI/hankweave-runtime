@@ -204,6 +204,51 @@
           },
           "description": "Model records added to the model catalog for every run from this directory: new models, or the deployment's real prices and limits. Merged over hank.json `models`."
         },
+        "harness": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,39}$",
+          "description": "Harness every codon runs on, replacing each codon's, loop's and hank's own: 'pi', 'omp', 'claude-code', or a harness declared under `harnesses`. Env: HANKWEAVE_RUNTIME_HARNESS; --harness wins over both."
+        },
+        "harnesses": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "command": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "minItems": 1,
+                "description": "The ACP agent's command and arguments, e.g. [\"/opt/bin/my-agent\", \"--acp\"]"
+              },
+              "providers": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "minItems": 1,
+                "description": "Providers whose '<provider>/<model>' spellings it runs"
+              },
+              "fullAccessMode": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The agent's `mode` config option value that approves every tool"
+              }
+            },
+            "required": [
+              "command",
+              "providers"
+            ],
+            "additionalProperties": false
+          },
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9-]{0,39}$"
+          },
+          "description": "Custom harnesses: any command that speaks ACP v1 (newline-delimited JSON-RPC over stdio with sessionCapabilities.resume and model/mode configOptions), run as an untested harness under the id given here. Only hankweave.json can name a command; a hank never can. Verify with `hankweave harness check <id> --model <provider>/<model>`."
+        },
         "$schema": {
           "type": "string",
           "description": "JSON Schema URL for editor support"

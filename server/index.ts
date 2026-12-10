@@ -10,10 +10,11 @@ import path from "node:path";
 import { BasicTUI } from "./basic-tui.js";
 import { CleanupCommand } from "./cleanup-command.js";
 import { HELP_TEXT, parseCliArgs, showDeprecationWarnings } from "./cli-parser.js";
-import { ensureSchemaUrl, resolveSettings, validateHank } from "./config.js";
+import { ensureSchemaUrl, hankHarnesses, resolveSettings, validateHank } from "./config.js";
 import { findExecutionDirs, hashDataSource } from "./data-hasher.js";
 import { registerReplayCleanup } from "./execution-cleanup.js";
 import { ExecutionLayout } from "./execution-layout.js";
+import { HarnessChangeError, pinCodonHarnesses } from "./execution-planner.js";
 import type { ExecutionPlan, ExecutionSetup } from "./execution-setup.js";
 import {
   planExecutionEnvironment,
@@ -32,10 +33,11 @@ import {
   applyEnvOverlay,
   assertCodonRuntime,
   buildEnvOverlay,
-  ompBinary,
-  pi,
+  defaultCodonHarness,
+  describeHarness,
 } from "./harness/index.js";
-import { modelHarnesses, readModelConfigs } from "./harnesses.js";
+import { runHarnessCommand } from "./harness-command.js";
+import { modelHarnesses, prepareHarnesses, readModelConfigs } from "./harnesses.js";
 import { initProject } from "./init-command.js";
 import { maintainJournal } from "./journal-command.js";
 import { Models } from "./llm/index.js";
@@ -80,6 +82,28 @@ function dispatchPackCommand(args: string[]): boolean {
   // pipe, exit() would truncate queued findings / the bundle tree. Pack
   // starts no servers, so the process ends once the streams drain.
   process.exitCode = runPackCommand(args.slice(1));
+  return true;
+}
+
+/**
+ * `hankweave harness add|check|list` (spec 73), with its own flag namespace
+ * like pack. hankweave.json's custom harnesses (the working directory's) are
+ * configured first so `list` and `check` see them; nothing installs without
+ * `add`. `check` sees the environment a codon would: the HANKWEAVE_ overlay
+ * applied.
+ */
+async function dispatchHarnessCommand(args: string[]): Promise<boolean> {
+  if (args[0] !== "harness") return false;
+  let runtime: unknown;
+  try {
+    runtime = JSON.parse(fs.readFileSync(path.join(process.cwd(), "hankweave.json"), "utf-8"));
+  } catch {
+    runtime = undefined;
+  }
+  prepareHarnesses(runtime);
+  process.exitCode = await runHarnessCommand(args.slice(1), {
+    env: applyEnvOverlay(process.env, buildEnvOverlay()),
+  });
   return true;
 }
 
@@ -201,9 +225,10 @@ function printValidationError(error: unknown): void {
     console.error(`\nValidation failed:\n`);
     console.error(`   ${errorLines[0]}\n`); // Header line
 
-    // Add indentation and spacing for each error
+    // Add indentation and spacing for each error; a line that brings its
+    // own "- " list marker (formatZodErrors) takes the bullet instead
     for (let i = 1; i < errorLines.length; i++) {
-      const line = errorLines[i].trim();
+      const line = errorLines[i].trim().replace(/^- /, "");
       if (line) {
         console.error(`   • ${line}\n`);
       }
@@ -230,6 +255,7 @@ async function runValidationCli(
       executionPath: cliArgs.executionPath ? path.resolve(cliArgs.executionPath) : undefined,
       startNew: Boolean(cliArgs.startNew),
       modelOverride: resolvedConfig.model, // Pass resolved model override (from all config layers)
+      harnessOverride: resolvedConfig.harness, // --harness > HANKWEAVE_RUNTIME_HARNESS > hankweave.json
       originalUrl: hank.displayPath,
       skipSchemaRewrite: hank.skipSchemaRewrite,
       resolvedBudget: resolvedConfig.budget,
@@ -306,19 +332,25 @@ async function prepareExecution(
   return planExecutionEnvironment(executionOptions(cliArgs, source, resolvedConfig, executionPath));
 }
 
-function displayExecutionStartup(executionSetup: ExecutionSetup): void {
+function displayExecutionStartup(
+  executionSetup: ExecutionSetup,
+  source: StartupSource,
+  resolvedConfig: ResolvedConfig,
+): void {
   // Display grouped startup info
   const executionId = path.basename(executionSetup.executionPath);
-  const omp = ompBinary();
+  const fallback = defaultCodonHarness();
+  const harnesses = hankHarnesses(source.hank.configPath, {
+    harnessOverride: resolvedConfig.harness,
+    fallback,
+  });
   renderStartupInfo({
     executionId,
     isResuming: executionSetup.isResuming,
     sourcePath: executionSetup.readOnlySourceDataPath,
     executionPath: executionSetup.executionPath,
     linkType: executionSetup.linkType,
-    runtime: omp
-      ? { name: "omp", version: omp }
-      : { name: "pi", version: pi?.version ?? "not in this build" },
+    harnesses: (harnesses.length > 0 ? harnesses : [fallback]).map((id) => describeHarness(id)),
   });
 }
 
@@ -488,8 +520,10 @@ function createServerConfig(context: RuntimeStartup, validationResult: Validatio
     // Output overwrite mode: when true, overwrite existing files instead of renaming
     overwriteOutput: Boolean(cliArgs.overwriteOutput),
 
-    // Required: codons from validation
-    codons,
+    // Required: codons from validation, each with its harness pinned (the
+    // default included), so the plan records what every codon runs on and a
+    // resumed execution can be held to it
+    codons: pinCodonHarnesses(codons, defaultCodonHarness()),
 
     // Optional: global system prompt (ENG-122)
     globalSystemPrompt,
@@ -555,6 +589,13 @@ async function launchRuntime(
 }
 
 /**
+ * A hank the startup checks refused: a model its harness can't run here, a
+ * missing requirement, a rule it breaks. Its message says what to fix, as
+ * `--validate` prints it, so the CLI prints no stack for it.
+ */
+class HankRefusedError extends Error {}
+
+/**
  * An error's stack frames without the "Name: message" header the stack
  * starts with: the message is already printed above it, and a multi-line
  * message (a hank validation report) would otherwise appear twice.
@@ -596,9 +637,17 @@ async function startRuntime(context: RuntimeStartup): Promise<RuntimeShutdownRes
     executionPath: executionSetup.executionPath,
     logger: serverLogger,
     modelOverride: resolvedConfig.model, // Use resolved model from all config layers
+    harnessOverride: resolvedConfig.harness, // --harness > HANKWEAVE_RUNTIME_HARNESS > hankweave.json
     // Replay never contacts a provider — don't require harness credentials.
     skipSelfTests: !!resolvedConfig.replayDir,
     budgetPolicy: resolvedConfig.budget,
+  }).catch((error: unknown) => {
+    // validateHank refuses a hank with a plain Error whose message says what
+    // to fix; a TypeError or the like is a bug and keeps its stack.
+    if (error instanceof Error && error.constructor === Error) {
+      throw new HankRefusedError(error.message);
+    }
+    throw error;
   });
 
   displayValidatedHank(validationResult, absoluteConfigPath, resolvedConfig);
@@ -651,11 +700,12 @@ function parsesOnly(cliArgs: CliArgs): boolean {
  */
 async function loadModels(cliArgs: CliArgs, source: StartupSource): Promise<void> {
   const parseOnly = parsesOnly(cliArgs);
-  // A build without pi runs codons only on omp: say so before checking a model it can't.
-  if (!parseOnly) assertCodonRuntime();
+  const raw = prepareModelConfigs(source.hank.configPath, parseOnly);
   const models = await Models.load({
-    raw: readModelConfigs(source.hank.configPath),
+    raw,
     cliModel: cliArgs.model,
+    cliHarness: cliArgs.harness,
+    defaultCodonHarness: defaultCodonHarness(),
     harnesses: modelHarnesses(),
     env: applyEnvOverlay(process.env, buildEnvOverlay()),
     network: !parseOnly,
@@ -665,8 +715,25 @@ async function loadModels(cliArgs: CliArgs, source: StartupSource): Promise<void
   for (const problem of models.problems()) console.log(`! ${problem}`);
 }
 
+/**
+ * The raw model configs, after hankweave.json's custom ACP harnesses are in
+ * place, so they are there before any harness is asked about a model.
+ */
+function prepareModelConfigs(configPath: string, parseOnly: boolean) {
+  // A build without pi runs codons only on omp: say so before checking a model it can't.
+  if (!parseOnly) assertCodonRuntime();
+  const raw = readModelConfigs(configPath);
+  prepareHarnesses(raw.runtime);
+  return raw;
+}
+
+/** `hankweave pack …` and `hankweave harness …`: whether argv was one of them, now handled. */
+async function dispatchSubcommand(argv: string[]): Promise<boolean> {
+  return dispatchPackCommand(argv) || (await dispatchHarnessCommand(argv));
+}
+
 async function main() {
-  if (dispatchPackCommand(process.argv.slice(2))) return;
+  if (await dispatchSubcommand(process.argv.slice(2))) return;
   const cliArgs = parseArguments();
   if (await handleEarlyCommands(cliArgs)) return;
   // A run applies HANKWEAVE_*=unset before anything reads provider
@@ -709,7 +776,7 @@ async function main() {
         skipSchemaRewrite: source.hank.skipSchemaRewrite,
       });
       const executionSetup = await setupExecutionEnvironment(plan);
-      displayExecutionStartup(executionSetup);
+      displayExecutionStartup(executionSetup, source, resolvedConfig);
       process.chdir(executionSetup.executionPath);
       result = await startRuntime({
         lock,
@@ -750,10 +817,13 @@ if (isEntry) {
     await main();
   } catch (error) {
     console.error(`Error: ${error instanceof Error ? error.message : String(error)}`);
+    // A refusal the message explains in full prints no stack.
     if (
       error instanceof Error &&
       !(error instanceof RuntimeLockHeldError) &&
-      !(error instanceof GitMissingError)
+      !(error instanceof GitMissingError) &&
+      !(error instanceof HarnessChangeError) &&
+      !(error instanceof HankRefusedError)
     ) {
       printStartupErrorDetails(error);
     }

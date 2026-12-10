@@ -8,7 +8,15 @@ import {
 } from "./config-validation/sentinel.schema.js";
 import { describeIgnoredEntries, HankConfigFile, HankDir, type HankRef } from "./hank-dir.js";
 import { hankweaveEnvEntries } from "./hankweave-env.js";
-import { type ModelInfo, Models, modelsBlockSchema, type PriceStatus } from "./llm/index.js";
+import { defaultCodonHarness, doorFor, harnessUnavailable } from "./harness/index.js";
+import {
+  type ModelCheck,
+  type ModelInfo,
+  Models,
+  modelsBlockSchema,
+  type PriceStatus,
+} from "./llm/index.js";
+import { HARNESS_ID_PATTERN } from "./provider-ids.js";
 import { CodonId } from "./types/branded-types.js";
 import type { AllocationMode, OnExceededPolicy } from "./types/budget-types.js";
 import type { ModelName } from "./types/types.js";
@@ -334,14 +342,27 @@ function modelValidationRefinement(model: string | undefined): boolean {
 }
 
 /**
+ * A rejected model's message, headed by what is wrong: the spelling ("Invalid
+ * model"), or running it here ("Can't run": no credentials, the harness
+ * unreachable or unavailable), so a sign-in problem never reads as a typo.
+ */
+function modelIssueMessage(model: string, result: ModelCheck): string {
+  if (result.ok) return `Invalid model '${model}'`;
+  const cannotRun =
+    result.kind === "no-credentials" ||
+    result.kind === "unreachable" ||
+    result.kind === "harness-unavailable";
+  return `${cannotRun ? "Can't run" : "Invalid model"} '${model}': ${result.message}`;
+}
+
+/**
  * Reusable model validation error message generator.
  * Used in Zod refinements to provide consistent error messages.
  */
 function modelValidationError(model: string | undefined) {
   if (!model) throw new Error("Unreachable");
-  const result = Models.current().check(model, "codon");
   return {
-    message: `Invalid model '${model}': ${result.ok ? "" : result.message}`,
+    message: modelIssueMessage(model, Models.current().check(model, "codon")),
     path: ["model"],
   };
 }
@@ -475,6 +496,43 @@ function codonsUnderDollarBudget(
       : global || config.budget?.maxDollars !== undefined
         ? [config]
         : [],
+  );
+}
+
+/**
+ * W11: Plain ACP doors (non-Claude-Code custom harnesses) report usage only
+ * when a codon finishes, not mid-codon. Warn when a dollar or token budget
+ * applies to one so operators know it won't stop mid-codon on overbudget.
+ */
+function plainAcpBudgetWarnings(
+  hankBudget: HankBudgetInput,
+  codons: CodonConfig[],
+  options: { ceilingMaxDollars?: number } = {},
+): string[] {
+  const dollarCapped = new Set(
+    codonsUnderDollarBudget(hankBudget, codons, options).map((codon) => codon.id),
+  );
+  const allCodons = codons.flatMap((config) => (config.type === "loop" ? config.codons : [config]));
+  const warnings: string[] = [];
+  for (const codon of allCodons) {
+    if (!codon.harness || !isCodonUnderUsageCap(codon, dollarCapped)) continue;
+    const door = doorFor(codon.harness);
+    if (!door || door.rawMessages) continue;
+    warnings.push(
+      `Budget: '${codon.id}' runs on ACP harness '${door.id}', which reports usage only when a ` +
+        "codon finishes — it will not be stopped mid-codon if it goes over budget, though loops, " +
+        "extensions, and subsequent codons still check the reported cost at codon boundaries.",
+    );
+  }
+  return warnings;
+}
+
+function isCodonUnderUsageCap(codon: Codon, dollarCapped: ReadonlySet<string>): boolean {
+  if (dollarCapped.has(codon.id)) return true;
+  const budget = codon.budget;
+  return (
+    budget !== undefined &&
+    (budget.maxOutputTokens !== undefined || budget.maxContextTokens !== undefined)
   );
 }
 
@@ -700,12 +758,26 @@ export function computeBudgetWarnings(
     }
   }
 
+  warnings.push(...plainAcpBudgetWarnings(hankBudget, codons, options));
+
   return warnings;
 }
 
 // -------------
 // Codon and Loop Schemas
 // -------------
+
+/**
+ * A harness id: `pi`, `omp`, `claude-code`, or a custom harness hankweave.json
+ * declares. The grammar is checked here; whether the id names a harness this
+ * run has is the model check's (server/llm/models.ts) and `--validate`'s.
+ */
+const harnessIdSchema = z
+  .string()
+  .regex(
+    HARNESS_ID_PATTERN,
+    "A harness id is lowercase letters, digits and hyphens, e.g. 'pi', 'omp' or 'claude-code'",
+  );
 
 /**
  * Base codon object schema (before refinements).
@@ -760,6 +832,11 @@ export const codonObjectSchema = z.object({
     .min(1, "Model cannot be empty")
     .describe(
       "Model for this codon, as '<provider>/<model>' exactly as the harness that runs it knows it ('anthropic/claude-sonnet-5-5', 'openai-codex/gpt-5.6-sol', 'openrouter/moonshotai/kimi-k3'), or 'pi/<provider>/<model>' to run it through Pi. Case-sensitive; no shortcuts. A model is accepted once its harness confirms it can run it; anything else fails validation with ids to use instead.",
+    ),
+  harness: harnessIdSchema
+    .optional()
+    .describe(
+      "Harness this codon runs on: 'pi' (the default), 'omp', 'claude-code' (Claude Code over ACP; install it with `hankweave harness add claude-code`), or a harness hankweave.json declares. Overrides its loop's and the hank's `harness`; --harness, HANKWEAVE_RUNTIME_HARNESS and hankweave.json `harness` override it. Without any, codons run on pi, or on omp when HANKWEAVE_OMP is set.",
     ),
   continuationMode: z
     .enum(["fresh", "continue-previous"], {
@@ -963,12 +1040,15 @@ export const codonSchema = codonObjectSchema
     },
   )
   .transform((codon, ctx) => {
-    const result = Models.current().check(codon.model, "codon");
+    // The model is checked with the harness the codon runs on: its explicit
+    // one (loadHankFile wrote in the effective override/loop/hank choice),
+    // else the run's default, which the model module knows.
+    const result = Models.current().check(codon.model, "codon", codon.harness);
 
     if (!result.ok) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: `Invalid model '${codon.model}': ${result.message}`,
+        message: modelIssueMessage(codon.model, result),
         path: ["model"],
       });
       return z.NEVER;
@@ -1010,6 +1090,9 @@ export const loopSchema = z.object({
     .optional()
     .describe("Optional description shown to users about what this loop does"),
   terminateOn: loopTerminationSchema.describe("Termination condition for the loop"),
+  harness: harnessIdSchema
+    .optional()
+    .describe("Harness for this loop's codons that name none (see a codon's `harness`)."),
   codons: z
     .array(codonSchema)
     .min(1, "Loop must contain at least one codon. Fix: Add codons to the loop.")
@@ -1361,6 +1444,12 @@ export const hankRequirementsSchema = z.object({
     .describe(
       'Host programs (bare names, resolved on PATH) that must be installed for this hank to run, e.g. ["bun", "jq"]. The runtime checks these before the run starts but never infers them from commands: hank authors — human or agent — are responsible for keeping this list current as rigSetup, beforeCopy, and other commands change.',
     ),
+  harnesses: z
+    .array(harnessIdSchema)
+    .optional()
+    .describe(
+      'Harnesses this hank needs, e.g. ["claude-code"]. --validate and startup check each is available (pi in this build, HANKWEAVE_OMP set for omp, an installed adapter for an ACP harness) and print the `hankweave harness add` command for one that is missing.',
+    ),
 });
 
 /**
@@ -1393,6 +1482,11 @@ const sharedHankRootFields = {
   requirements: hankRequirementsSchema
     .optional()
     .describe("Requirements that must be met for this hank to run (optional)"),
+  harness: harnessIdSchema
+    .optional()
+    .describe(
+      "Harness for every codon that names none and isn't in a loop that names one (see a codon's `harness`).",
+    ),
   globalSystemPromptFile: refFieldSchema("globalSystemPromptFile")
     .optional()
     .describe(
@@ -1465,6 +1559,9 @@ export const loopAuthoringSchema = z
     name: z.string().min(1).describe("Human-readable name displayed in UI and logs"),
     description: z.string().optional().describe("Optional description shown to users"),
     terminateOn: loopTerminationSchema.describe("Termination condition for the loop"),
+    harness: harnessIdSchema
+      .optional()
+      .describe("Harness for this loop's codons that name none (see a codon's `harness`)."),
     codons: z
       .array(codonObjectSchema.strict())
       .min(1)
@@ -1641,6 +1738,44 @@ export const runtimeConfigSchema = z
         "Model records added to the model catalog for every run from this directory: new " +
           "models, or the deployment's real prices and limits. Merged over hank.json `models`.",
       ),
+    // Harnesses (spec 73)
+    harness: harnessIdSchema
+      .optional()
+      .describe(
+        "Harness every codon runs on, replacing each codon's, loop's and hank's own: 'pi', 'omp', " +
+          "'claude-code', or a harness declared under `harnesses`. Env: HANKWEAVE_RUNTIME_HARNESS; " +
+          "--harness wins over both.",
+      ),
+    harnesses: z
+      .record(
+        harnessIdSchema,
+        z
+          .object({
+            command: z
+              .array(z.string().min(1))
+              .min(1)
+              .describe(
+                'The ACP agent\'s command and arguments, e.g. ["/opt/bin/my-agent", "--acp"]',
+              ),
+            providers: z
+              .array(z.string().min(1))
+              .min(1)
+              .describe("Providers whose '<provider>/<model>' spellings it runs"),
+            fullAccessMode: z
+              .string()
+              .min(1)
+              .optional()
+              .describe("The agent's `mode` config option value that approves every tool"),
+          })
+          .strict(),
+      )
+      .optional()
+      .describe(
+        "Custom harnesses: any command that speaks ACP v1 (newline-delimited JSON-RPC over stdio " +
+          "with sessionCapabilities.resume and model/mode configOptions), run as an untested " +
+          "harness under the id given here. Only hankweave.json can name a command; a hank never " +
+          "can. Verify with `hankweave harness check <id> --model <provider>/<model>`.",
+      ),
   })
   .strict()
   .refine(
@@ -1683,7 +1818,14 @@ export type RuntimeConfig = z.infer<typeof runtimeConfigSchema>;
 export interface HankweaveConfig
   extends Omit<
     Required<RuntimeConfig>,
-    "model" | "ignoreRigFailures" | "outputDirectory" | "shimIdleTimeout" | "budget" | "models"
+    | "model"
+    | "ignoreRigFailures"
+    | "outputDirectory"
+    | "shimIdleTimeout"
+    | "budget"
+    | "models"
+    | "harness"
+    | "harnesses"
   > {
   // Fields from RuntimeConfig that remain optional
   /** Default shim idle timeout in seconds (optional) */
@@ -1698,6 +1840,12 @@ export interface HankweaveConfig
    * - If set via Recommendations/Defaults (layers 4-5): Used as fallback for codons without model specified
    */
   model?: ModelName;
+
+  /** The operator's harness for every codon (--harness > HANKWEAVE_RUNTIME_HARNESS > hankweave.json). */
+  harness?: string;
+
+  /** hankweave.json's custom ACP harnesses (read at startup by configureAcpHarnesses). */
+  harnesses?: RuntimeConfig["harnesses"];
 
   /**
    * Where to copy outputs (relative to CWD).
@@ -1912,26 +2060,26 @@ export function readRawHankJson(hankPath: string): unknown {
 }
 
 /**
- * Load and parse a hank file (hank.json).
- * Returns the structured file with meta, overrides, and hank (codons array).
+ * Write the effective model and harness into every codon of a raw hank, so
+ * the schema validates (and the model check sees) what will run.
  *
- * @param hankPath - Path to the hank.json file
- * @returns Parsed and validated hank file (with un-branded IDs from Zod)
- * @throws Error with detailed validation messages if file is invalid
+ * - `modelOverride` replaces every codon's model. Per-codon model strings
+ *   then don't block a valid global override.
+ * - The harness is the operator's override, else the codon's own, else its
+ *   loop's, else the hank's root `harness`. A codon with none keeps none
+ *   here; a run pins the default (pi, or omp when HANKWEAVE_OMP is set) into
+ *   its plan (pinCodonHarnesses), and a resume refuses a plan whose
+ *   harnesses the current settings would change.
+ *
+ * Returns a copy; the input is not changed.
  */
-export function loadHankFile(options: {
-  hankPath: string;
-  modelOverride?: string;
-}): z.infer<typeof hankFileSchema> {
-  const { hankPath, modelOverride } = options;
-  const rawConfig = readRawHankJson(hankPath);
-
-  // Apply model override directly to the raw hank JSON before schema validation.
-  // This keeps the full Zod validation + model transformation pipeline intact while ensuring per-codon model strings don't block a
-  // valid global override.
-  // It avoids duplicating schemas or bypassing validation, and makes override
-  // semantics explicit: we validate the effective config that will run.
-  const applyModelOverrideRecursive = (configs: unknown): unknown => {
+export function withEffectiveCodonSettings(
+  rawConfig: unknown,
+  options: { modelOverride?: string; harnessOverride?: string },
+): unknown {
+  if (!rawConfig || typeof rawConfig !== "object" || !("hank" in rawConfig)) return rawConfig;
+  const { modelOverride, harnessOverride } = options;
+  const rewrite = (configs: unknown, inherited: unknown): unknown => {
     if (!Array.isArray(configs)) {
       return configs;
     }
@@ -1943,22 +2091,67 @@ export function loadHankFile(options: {
       if (configObj.type === "loop") {
         return {
           ...configObj,
-          codons: applyModelOverrideRecursive(configObj.codons),
+          codons: rewrite(configObj.codons, configObj.harness ?? inherited),
         };
       }
+      const harness = harnessOverride ?? configObj.harness ?? inherited;
       return {
         ...configObj,
-        model: modelOverride,
+        ...(modelOverride ? { model: modelOverride } : {}),
+        ...(harness !== undefined ? { harness } : {}),
       };
     });
   };
+  const root = rawConfig as Record<string, unknown>;
+  return { ...root, hank: rewrite(root.hank, root.harness) };
+}
 
-  if (modelOverride && rawConfig && typeof rawConfig === "object") {
-    const configObj = rawConfig as Record<string, unknown>;
-    if ("hank" in configObj) {
-      configObj.hank = applyModelOverrideRecursive(configObj.hank);
+/**
+ * The harnesses a hank's codons run on under these settings, in the order
+ * they first appear: each codon's effective harness (withEffectiveCodonSettings),
+ * else `fallback`, the run's default, as pinCodonHarnesses records it.
+ */
+export function hankHarnesses(
+  hankPath: string,
+  options: { harnessOverride?: string; fallback: string },
+): string[] {
+  const effective = withEffectiveCodonSettings(readRawHankJson(hankPath), {
+    harnessOverride: options.harnessOverride,
+  }) as { hank?: unknown } | null;
+  const ids = new Set<string>();
+  const visit = (configs: unknown): void => {
+    if (!Array.isArray(configs)) return;
+    for (const config of configs) {
+      if (!config || typeof config !== "object") continue;
+      const entry = config as Record<string, unknown>;
+      if (entry.type === "loop") visit(entry.codons);
+      else ids.add(typeof entry.harness === "string" ? entry.harness : options.fallback);
     }
-  }
+  };
+  visit(effective?.hank);
+  return [...ids];
+}
+
+/**
+ * Load and parse a hank file (hank.json).
+ * Returns the structured file with meta, overrides, and hank (codons array).
+ *
+ * @param hankPath - Path to the hank.json file
+ * @returns Parsed and validated hank file (with un-branded IDs from Zod)
+ * @throws Error with detailed validation messages if file is invalid
+ */
+export function loadHankFile(options: {
+  hankPath: string;
+  modelOverride?: string;
+  /** --harness / HANKWEAVE_RUNTIME_HARNESS / hankweave.json `harness`: every codon's harness. */
+  harnessOverride?: string;
+}): z.infer<typeof hankFileSchema> {
+  const { hankPath, modelOverride, harnessOverride } = options;
+  // Validate the effective config that will run (withEffectiveCodonSettings).
+  const rawConfig = withEffectiveCodonSettings(readRawHankJson(hankPath), {
+    modelOverride,
+    harnessOverride,
+  });
 
   // Validate with hankFileSchema
   const result = hankFileSchema.safeParse(rawConfig);
@@ -1988,7 +2181,7 @@ export function loadRuntimeConfig(runtimeConfigPath?: string): RuntimeConfig {
       throw new Error("is not a regular file");
     }
     const rawConfig = JSON.parse(source.bytes.toString("utf-8"));
-    warnAndDropDeprecatedTelemetry(rawConfig, configPath);
+    refuseRemovedTelemetry(rawConfig, configPath);
 
     // Validate with runtimeConfigSchema
     const result = runtimeConfigSchema.safeParse(rawConfig);
@@ -2015,15 +2208,14 @@ export function loadRuntimeConfig(runtimeConfigPath?: string): RuntimeConfig {
 }
 
 /**
- * Hankweave 0.14 stopped collecting usage data. A leftover `telemetry` block
- * in hankweave.json is accepted with a warning and ignored until 0.15, which
- * rejects it as an unknown key.
+ * Hankweave 0.14 stopped collecting usage data and ignored a leftover
+ * `telemetry` block with a warning; since 0.15 the block is refused, by name,
+ * rather than as one more unknown key.
  */
-function warnAndDropDeprecatedTelemetry(rawConfig: unknown, configPath: string): void {
+function refuseRemovedTelemetry(rawConfig: unknown, configPath: string): void {
   if (!rawConfig || typeof rawConfig !== "object" || !("telemetry" in rawConfig)) return;
-  delete (rawConfig as Record<string, unknown>).telemetry;
-  console.warn(
-    `⚠️  ${configPath}: "telemetry" is deprecated and ignored (Hankweave no longer collects telemetry). Remove it; Hankweave 0.15 will reject it.`,
+  throw new Error(
+    `Invalid runtime config file ${configPath}:\n  - "telemetry" was removed: Hankweave no longer collects telemetry. Remove the block.`,
   );
 }
 
@@ -2318,15 +2510,19 @@ function* codonsWithContext(configs: CodonConfig[]): Generator<{
  * @returns Object with validated codons array and optional global system prompt
  * @throws Error with detailed validation messages if config is invalid
  */
-export function loadCodonSequence(options: { configPath: string; modelOverride?: string }): {
+export function loadCodonSequence(options: {
+  configPath: string;
+  modelOverride?: string;
+  harnessOverride?: string;
+}): {
   codons: CodonConfig[];
   globalSystemPrompt: string | null;
 } {
-  const { configPath, modelOverride } = options;
+  const { configPath, modelOverride, harnessOverride } = options;
   const hank = HankDir.forConfig(configPath);
   try {
-    // Load and validate hank file (apply model override before validation when provided)
-    const hankFile = loadHankFile({ hankPath: configPath, modelOverride });
+    // Load and validate hank file (apply model and harness overrides before validation when provided)
+    const hankFile = loadHankFile({ hankPath: configPath, modelOverride, harnessOverride });
     const rawCodons = hankFile.hank;
 
     // Strict-ref preflight (spec 63 §3b): validate every authored ref BEFORE
@@ -2751,6 +2947,8 @@ export async function validateHank(options: {
   executionPath: string;
   logger: Logger;
   modelOverride?: string;
+  /** The operator's harness for every codon (resolveSettings: --harness > env > hankweave.json). */
+  harnessOverride?: string;
   /**
    * Skip the per-model harness self-tests (SDK availability + credentials).
    * Used in replay mode: replay never contacts a provider, so requiring API
@@ -2764,11 +2962,20 @@ export async function validateHank(options: {
    */
   budgetPolicy?: { maxDollars?: number; unpricedModels?: "estimate" | "refuse" };
 }): Promise<ValidationResult> {
-  const { configPath, executionPath, logger, modelOverride, skipSelfTests, budgetPolicy } = options;
+  const {
+    configPath,
+    executionPath,
+    logger,
+    modelOverride,
+    harnessOverride,
+    skipSelfTests,
+    budgetPolicy,
+  } = options;
   const hank = HankDir.forConfig(configPath);
 
   // Load hank file first to get requirements
-  const hankFile = loadHankFile({ hankPath: configPath, modelOverride });
+  const hankFile = loadHankFile({ hankPath: configPath, modelOverride, harnessOverride });
+  const fallbackHarness = defaultCodonHarness();
 
   // Validate required environment variables early (fail fast)
   if (hankFile.requirements?.env) {
@@ -2794,9 +3001,25 @@ export async function validateHank(options: {
     }
   }
 
+  // Validate required harnesses early (fail fast), like tools: pi in this
+  // build, HANKWEAVE_OMP for omp, an installed adapter for an ACP harness.
+  if (hankFile.requirements?.harnesses) {
+    const missing = hankFile.requirements.harnesses.flatMap((id) => {
+      const why = harnessUnavailable(id);
+      return why ? [`  ${id}: ${why}`] : [];
+    });
+    if (missing.length > 0) {
+      throw new Error(
+        `Required harnesses are not available:\n${missing.join("\n")}\n` +
+          "These are declared in the hank's requirements.harnesses field.",
+      );
+    }
+  }
+
   const { codons, globalSystemPrompt } = loadCodonSequence({
     configPath,
     modelOverride,
+    harnessOverride,
   });
 
   const result: ValidationResult = {
@@ -2882,6 +3105,15 @@ export async function validateHank(options: {
                 codon.id
               }): Cannot use continuationMode "continue-previous" when model differs from previous codon in loop. ` +
                 `Different models cannot share the same session ID. Change to "fresh" to start a new conversation with a different model.`,
+            );
+          }
+          const harness = codon.harness ?? fallbackHarness;
+          const previousHarness = previousCodon.harness ?? fallbackHarness;
+          if (harness !== previousHarness) {
+            throw new Error(
+              `${loopLabel} > Codon ${codonIndex + 1} (${codon.id}): Cannot use continuationMode "continue-previous" ` +
+                `when the harness differs from the previous codon in the loop ('${harness}' after '${previousHarness}'): ` +
+                `one harness can't open another's session. Change to "fresh", or run both on one harness.`,
             );
           }
         }
@@ -3135,6 +3367,15 @@ export async function validateHank(options: {
           throw new Error(
             `${codonLabel}: Cannot use continuationMode "continue-previous" when model differs from previous codon. ` +
               `Different models cannot share the same session ID. Change to "fresh" to start a new conversation with a different model.`,
+          );
+        }
+        const harness = codon.harness ?? fallbackHarness;
+        const previousHarness = codonToCheck.harness ?? fallbackHarness;
+        if (harness !== previousHarness) {
+          throw new Error(
+            `${codonLabel}: Cannot use continuationMode "continue-previous" when the harness differs from the ` +
+              `previous codon ('${harness}' after '${previousHarness}'): one harness can't open another's session. ` +
+              `Change to "fresh", or run both on one harness.`,
           );
         }
 

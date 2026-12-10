@@ -437,8 +437,8 @@ export interface StartupInfo {
   sourcePath: string;
   executionPath: string;
   linkType: string;
-  /** The embedded codon runtime and its version. */
-  runtime: { name: string; version: string };
+  /** The harnesses the hank's codons run on, each with what will run (describeHarness). */
+  harnesses: string[];
 }
 
 /**
@@ -455,7 +455,7 @@ export function renderStartupInfo(info: StartupInfo): void {
   console.log(`${c.dim}${status}:${c.reset} ${info.executionId}`);
   console.log(`  Source  ${c.dim}→${c.reset} ${sourceBasename}`);
   console.log(`  Exec    ${c.dim}→${c.reset} ${shortExecPath}`);
-  console.log(`  Runtime ${c.dim}→${c.reset} ${info.runtime.name} ${info.runtime.version}`);
+  console.log(`  Harness ${c.dim}→${c.reset} ${info.harnesses.join(", ")}`);
   console.log();
 }
 

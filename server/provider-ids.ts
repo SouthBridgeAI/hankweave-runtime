@@ -9,8 +9,20 @@
  */
 export const PI_HARNESS = "pi" as const;
 
-/** The in-process runtime a codon executes on. */
-export type Harness = typeof PI_HARNESS;
+/** omp (oh-my-pi) over its RPC mode: a pi, run from the binary `HANKWEAVE_OMP` names. */
+export const OMP_HARNESS = "omp" as const;
+
+/** Claude Code over ACP (server/harness/acp), the first known ACP door. */
+export const CLAUDE_CODE_HARNESS = "claude-code" as const;
+
+/**
+ * A codon harness id: `pi`, `omp`, a known ACP door (`claude-code`), or a
+ * custom ACP harness hankweave.json declares. Lowercase, digits and hyphens.
+ */
+export type Harness = string;
+
+/** The grammar every harness id follows, built in or custom. */
+export const HARNESS_ID_PATTERN = /^[a-z][a-z0-9-]{0,39}$/;
 
 /**
  * Providers whose models are priced under another provider's catalog id.

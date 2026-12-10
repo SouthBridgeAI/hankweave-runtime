@@ -4,7 +4,7 @@ import type {
   HarnessModelCheck,
   HarnessRow,
 } from "../../llm/index.js";
-import { PI_HARNESS } from "../../provider-ids.js";
+import { OMP_HARNESS } from "../../provider-ids.js";
 import { applyEnvOverlay, buildEnvOverlay } from "../environment.js";
 import { findOmpModel, type OmpModelRow, ompCatalog } from "./catalog.js";
 
@@ -25,14 +25,15 @@ function toHarnessRow(row: OmpModelRow): HarnessRow {
 }
 
 /**
- * omp's answer to "can you run provider/model here?", standing in for Pi's
- * when `HANKWEAVE_OMP` is set: omp is a pi, so it answers for the `pi/`
- * spelling too. Its catalog is the models omp lists under the run's
- * environment, which are those it has credentials for (its own logins and
- * keys, the environment's keys), with omp's own prices and limits.
+ * omp's answer to "can you run provider/model here?", for codons on the omp
+ * harness (the default when `HANKWEAVE_OMP` is set): omp is a pi, so it
+ * answers for the `pi/` spelling too. Its catalog is the models omp lists
+ * under the run's environment, which are those it has credentials for (its
+ * own logins and keys, the environment's keys), with omp's own prices and
+ * limits.
  */
 export class OmpModelCheck implements HarnessModelCheck {
-  readonly harness = PI_HARNESS;
+  readonly harness = OMP_HARNESS;
   readonly label = "omp";
 
   constructor(private readonly bin: string) {}

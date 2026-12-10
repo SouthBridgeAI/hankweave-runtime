@@ -2382,20 +2382,12 @@ describe("loadRuntimeConfig", () => {
     expect(() => loadRuntimeConfig(runtimeConfigPath)).toThrow("Invalid runtime config file");
   });
 
-  test("accepts a leftover telemetry block with a deprecation warning and drops it", () => {
+  test("refuses a leftover telemetry block by name", () => {
     createTestFile(
       runtimeConfigPath,
-      JSON.stringify({ port: 8080, telemetry: { enabled: false, endpoint: "not-a-url" } }),
+      JSON.stringify({ port: 8080, telemetry: { enabled: false } }),
     );
-    const warn = spyOn(console, "warn").mockImplementation(() => {});
-    try {
-      const result = loadRuntimeConfig(runtimeConfigPath);
-      expect(result).toEqual({ port: 8080 });
-      expect(warn).toHaveBeenCalledTimes(1);
-      expect(String(warn.mock.calls[0]?.[0])).toContain('"telemetry" is deprecated and ignored');
-    } finally {
-      warn.mockRestore();
-    }
+    expect(() => loadRuntimeConfig(runtimeConfigPath)).toThrow('"telemetry" was removed');
   });
 
   test("validates sentinel nested object", () => {

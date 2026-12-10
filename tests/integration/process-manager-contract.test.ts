@@ -2,7 +2,9 @@
 /**
  * The ProcessManager contract (server/harness/process-manager.ts), driven
  * against every implementation: PiSdkManager (live path, against a local
- * mock provider — keyless, offline), ReplayProcessManager (recorded log), and
+ * mock provider — keyless, offline), ReplayProcessManager (recorded log),
+ * AcpProcessManager against the mock ACP agent (tests/utils/mock-acp-agent.ts)
+ * through a raw-message door (claude-code) and a plain custom door, and
  * OmpRpcManager against the same mock when HANKWEAVE_TEST_OMP names an omp
  * binary (omp runs in a throwaway home whose models.yml points at the mock).
  *
@@ -25,6 +27,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Writable } from "node:stream";
 import { AgentSession } from "@earendil-works/pi-coding-agent";
+import { configureAcpHarnesses, doorFor, KNOWN_DOORS } from "../../server/harness/acp/door.js";
+import { AcpProcessManager } from "../../server/harness/acp/process-manager.js";
 import { OmpRpcManager } from "../../server/harness/omp/rpc-manager.js";
 import { PiSdkManager } from "../../server/harness/pi/sdk-manager.js";
 import type { AttemptOutcome, ProcessManager } from "../../server/harness/process-manager.js";
@@ -149,6 +153,13 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** The omp binary the omp driver runs, when the environment names one. */
 const TEST_OMP = process.env.HANKWEAVE_TEST_OMP;
 
+/** The mock ACP agent, run with this bun, and the custom door hankweave.json would declare for it. */
+const MOCK_ACP_COMMAND = [
+  process.execPath,
+  path.join(import.meta.dir, "../utils/mock-acp-agent.ts"),
+];
+const MOCK_ACP_DOOR = "mock-acp";
+
 /** Keep lifecycle waits bounded, including a force-kill against a stalled provider. */
 async function within<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -245,6 +256,16 @@ describe("ProcessManager contract", () => {
         sandbox: tempRoot,
       });
     }
+    // The plain door: what `harnesses.mock-acp` in hankweave.json declares.
+    configureAcpHarnesses({
+      custom: {
+        [MOCK_ACP_DOOR]: {
+          command: MOCK_ACP_COMMAND,
+          providers: ["anthropic"],
+          fullAccessMode: "bypassPermissions",
+        },
+      },
+    });
   });
 
   afterAll(() => {
@@ -253,6 +274,7 @@ describe("ProcessManager contract", () => {
       else delete process.env[key];
     }
     mock.stop();
+    configureAcpHarnesses({});
     fs.rmSync(tempRoot, { recursive: true, force: true });
   });
 
@@ -416,6 +438,45 @@ describe("ProcessManager contract", () => {
       }),
   };
 
+  /** AcpProcessManager on the mock ACP agent, through a door (looked up when the case runs). */
+  function acpManager(doorId: string, logPath: string, executionPath: string): AcpProcessManager {
+    const door = KNOWN_DOORS.get(doorId) ?? doorFor(doorId);
+    if (!door) throw new Error(`no door '${doorId}'`);
+    return new AcpProcessManager({
+      door,
+      command: MOCK_ACP_COMMAND,
+      executionPath,
+      agentRootPath: executionPath,
+      logger: new Logger(path.join(executionPath, "server.log")),
+      logPath,
+      defaultIdleTimeout: 30,
+      killGraceMs: 1000,
+    });
+  }
+
+  function acpCodon(doorId: string, behavior: string): Codon {
+    return createTestCodon({
+      id: `${doorId}-${behavior}`,
+      name: behavior,
+      model: "anthropic/claude-haiku-4-5",
+      continuationMode: "fresh",
+      promptFile: "unused-by-harness.md",
+    });
+  }
+
+  const acpDrivers: Driver[] = [
+    {
+      name: "AcpProcessManager (raw-message door claude-code, mock ACP agent)",
+      make: (logPath, executionPath) => acpManager("claude-code", logPath, executionPath),
+      codon: (behavior) => acpCodon("claude-code", behavior),
+    },
+    {
+      name: "AcpProcessManager (plain custom door, mock ACP agent)",
+      make: (logPath, executionPath) => acpManager(MOCK_ACP_DOOR, logPath, executionPath),
+      codon: (behavior) => acpCodon(MOCK_ACP_DOOR, behavior),
+    },
+  ];
+
   const drivers: Driver[] = [
     {
       name: "PiSdkManager (live path, local mock provider)",
@@ -455,6 +516,7 @@ describe("ProcessManager contract", () => {
           promptText: "irrelevant",
         }),
     },
+    ...acpDrivers,
     ...(TEST_OMP ? [ompDriver] : []),
   ];
 
@@ -962,4 +1024,192 @@ describe("ProcessManager contract", () => {
     },
     30_000,
   );
+
+  for (const doorId of ["claude-code", MOCK_ACP_DOOR]) {
+    describe(`AcpProcessManager specifics (${doorId})`, () => {
+      async function run(
+        prompt: string,
+        options: {
+          env?: Record<string, string>;
+          resume?: string;
+          continuation?: boolean;
+          isExtension?: boolean;
+          manager?: ProcessManager;
+          logPath?: string;
+        } = {},
+      ) {
+        const fresh = freshCase();
+        const logPath = options.logPath ?? fresh.logPath;
+        const executionPath = path.dirname(path.dirname(path.dirname(logPath)));
+        const manager = options.manager ?? track(acpManager(doorId, logPath, executionPath));
+        const codon = createTestCodon({
+          id: `${doorId}-specific`,
+          name: "specific",
+          model: "anthropic/claude-haiku-4-5",
+          continuationMode: options.continuation ? "continue-previous" : "fresh",
+          promptFile: "unused-by-harness.md",
+          env: options.env,
+        });
+        const exit = waitForExit(manager);
+        await manager.spawn(codon, options.resume ?? null, {
+          prompt,
+          systemPrompt: "Be brief.",
+          isExtension: options.isExtension,
+        });
+        const outcome = await exit;
+        manager.removeAllListeners();
+        return { outcome, manager, logPath, records: readLog(logPath) };
+      }
+
+      test("a tool call and a granted permission reach the log; an extension resumes the session", async () => {
+        const first = await run("TOOL PERMISSION please");
+        expect(first.outcome).toEqual({ exitCode: 0, contextExceeded: false });
+        for (const record of first.records) logMessageSchema.parse(record);
+        const toolUse = first.records
+          .filter((r) => r.type === "assistant")
+          .flatMap((r) => (r.message as { content: Array<Record<string, unknown>> }).content)
+          .find((block) => block.type === "tool_use");
+        expect(toolUse).toMatchObject({
+          name: "Bash",
+          input: { command: "echo MOCK-TOOL > tool.txt" },
+        });
+        const toolResult = first.records
+          .filter((r) => r.type === "user")
+          .flatMap((r) => (r.message as { content: Array<Record<string, unknown>> }).content)
+          .find((block) => block.type === "tool_result");
+        expect(toolResult).toMatchObject({ tool_use_id: toolUse?.id });
+        const result = first.records.at(-1) as { type: string; result: string; usage?: unknown };
+        expect(result.type).toBe("result");
+        expect(result.result).toContain("(permission: allow_always)");
+        expect(result.usage).toBeDefined();
+        const init = first.records.find((r) => r.type === "system" && r.subtype === "init");
+        const sessionId = String(init?.session_id);
+
+        // A new process resumes the session: same id, no second fresh session, no placeholder result.
+        const firstLength = first.records.length;
+        const second = await run("Again.", {
+          resume: sessionId,
+          isExtension: true,
+          manager: first.manager,
+          logPath: first.logPath,
+        });
+        expect(second.outcome).toEqual({ exitCode: 0, contextExceeded: false });
+        const appended = second.records.slice(firstLength);
+        expect(appended.filter((r) => r.type === "result")).toHaveLength(1);
+        expect(appended.filter((r) => r.type === "result" && r.num_turns === 0)).toEqual([]);
+        for (const record of appended.filter((r) => r.session_id !== undefined)) {
+          expect(record.session_id).toBe(sessionId);
+        }
+      }, 30_000);
+
+      test("a resumed session bills the codon's own turns: extensions add up, a continuation starts at zero", async () => {
+        const cost = (records: Array<Record<string, unknown>>) =>
+          ([...records].reverse().find((r) => r.type === "result") as { total_cost_usd?: number })
+            .total_cost_usd;
+        const first = await run("Say OK.");
+        const turn = cost(first.records) ?? 0;
+        expect(turn).toBeGreaterThan(0);
+        const sessionId = String(first.records.find((r) => r.type === "system")?.session_id);
+
+        // An extension on the same manager: the result is the codon's running total.
+        const extended = await run("Again.", {
+          resume: sessionId,
+          isExtension: true,
+          manager: first.manager,
+          logPath: first.logPath,
+        });
+        expect(cost(extended.records)).toBeCloseTo(2 * turn, 10);
+
+        // The next codon (a new manager) continues the session: its own turn, not all three.
+        const next = await run("Recall.", {
+          resume: sessionId,
+          continuation: true,
+          logPath: first.logPath,
+        });
+        expect(next.outcome).toEqual({ exitCode: 0, contextExceeded: false });
+        expect(cost(next.records)).toBeCloseTo(turn, 10);
+      }, 30_000);
+
+      test("a turn killed before its result doesn't come off the next codon's cost", async () => {
+        // Claude Code (2.1.333, measured live 9 Dec 2026), like the mock, leaves a killed turn out
+        // of the session's cumulative totals when it is resumed, so the continuation's baseline
+        // stays at the last result: the next codon is billed its whole turn.
+        const cost = (records: Array<Record<string, unknown>>) => {
+          const result = [...records].reverse().find((r) => r.type === "result");
+          return typeof result?.total_cost_usd === "number" ? result.total_cost_usd : undefined;
+        };
+        const turn = cost((await run("Say OK.")).records) ?? 0;
+        expect(turn).toBeGreaterThan(0);
+
+        const { executionPath, logPath } = freshCase();
+        const killed = track(acpManager(doorId, logPath, executionPath));
+        killed.on("exit", () => {});
+        await killed.spawn(
+          createTestCodon({
+            id: `${doorId}-killed`,
+            name: "killed",
+            model: "anthropic/claude-haiku-4-5",
+            continuationMode: "fresh",
+            promptFile: "unused-by-harness.md",
+          }),
+          null,
+          { prompt: "STALL", systemPrompt: null },
+        );
+        const deadline = Date.now() + 10_000;
+        while (!readLog(logPath).some((r) => r.type === "assistant") && Date.now() < deadline) {
+          await sleep(25);
+        }
+        const sessionId = String(readLog(logPath).find((r) => r.session_id)?.session_id);
+        await within(killed.forceKill(), 2000);
+        killed.removeAllListeners();
+
+        const next = await run("Say OK.", { resume: sessionId, continuation: true, logPath });
+        expect(next.outcome).toEqual({ exitCode: 0, contextExceeded: false });
+        expect(cost(next.records)).toBeCloseTo(turn, 10);
+      }, 30_000);
+
+      test("a continuation whose session can't be resumed fails the codon, never a fresh session", async () => {
+        const { outcome, records } = await run("Say OK.", {
+          resume: "no-such-session",
+          continuation: true,
+        });
+        expect(outcome.exitCode).toBe(1);
+        expect(outcome.failure?.message).toContain("couldn't be resumed");
+        expect(records).toMatchObject([{ type: "result", is_error: true }]);
+      }, 30_000);
+
+      test("an authentication error (-32000) is a permanent failure", async () => {
+        const { outcome } = await run("AUTH-FAIL");
+        expect(outcome.exitCode).toBe(1);
+        expect(outcome.failure).toMatchObject({ type: "api-error", retriable: false });
+      }, 30_000);
+
+      test("the agent exiting mid-turn is an error result carrying its stderr", async () => {
+        const { outcome, records } = await run("CRASH");
+        expect(outcome.exitCode).toBe(1);
+        expect(outcome.failure?.message).toContain("MOCK-CRASH");
+        expect(records.at(-1)).toMatchObject({ type: "result", is_error: true });
+      }, 30_000);
+
+      test("a session that ignores the model fails the attempt (permanently)", async () => {
+        const { outcome } = await run("Say OK.", { env: { MOCK_ACP_IGNORE_MODEL: "1" } });
+        expect(outcome.exitCode).toBe(1);
+        expect(outcome.failure).toMatchObject({ retriable: false });
+        expect(outcome.failure?.message).toContain("not the requested 'claude-haiku-4-5'");
+      }, 30_000);
+
+      test.if(doorId === "claude-code")(
+        "a raw init naming another model fails the attempt",
+        async () => {
+          const { outcome, records } = await run("Say OK.", {
+            env: { MOCK_ACP_INIT_MODEL: "claude-opus-5-5" },
+          });
+          expect(outcome.exitCode).toBe(1);
+          expect(outcome.failure?.message).toContain("runs 'claude-opus-5-5'");
+          expect(records.at(-1)).toMatchObject({ type: "result", is_error: true });
+        },
+        30_000,
+      );
+    });
+  }
 });

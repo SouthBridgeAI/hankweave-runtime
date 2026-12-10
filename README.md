@@ -262,9 +262,15 @@ Hankweave includes per-codon [cost and token tracking](https://hankweave.southbr
 <details>
 <summary><strong>What models and harnesses are supported?</strong></summary>
 
-One runtime ships, embedded as a library (no external CLI to install): the **Pi coding agent**. Every codon runs on it — Anthropic Claude, Google Gemini, OpenAI GPT, Z.AI GLM, Kimi via OpenRouter, AWS Bedrock, and any model pi can serve. Write every model as `<provider>/<model>`, exactly as Pi knows it (`anthropic/claude-sonnet-5-5`, `google/gemini-2.5-flash`); the `pi/<provider>/<model>` spelling names the Pi runner explicitly.
+Out of the box, codons run on the embedded **Pi coding agent** — a built-in library that handles Anthropic Claude, Google Gemini, OpenAI GPT, Z.AI GLM, Kimi via OpenRouter, AWS Bedrock, and any custom provider in your Pi catalog (`~/.pi/agent/models.json`) with no extra CLI to install. Write models as `<provider>/<model>` (`anthropic/claude-sonnet-5-5`, `google/gemini-2.5-flash`), or prefix with `pi/` to pin a codon to Pi explicitly.
 
-**Anthropic authentication.** We recommend an API key: `ANTHROPIC_API_KEY`. Pi's own logins keep working too: hankweave reads pi's credential store (`~/.pi/agent/auth.json`, filled by `pi` → `/login`). Using a Claude subscription through pi is governed by Anthropic's terms and is your responsibility; hankweave neither provides a login for it nor blocks it, and never reads Claude Code's own login.
+**Anthropic authentication on Pi.** Use `ANTHROPIC_API_KEY` for API billing, or use your existing Pi login (`~/.pi/agent/auth.json`, configured via `pi` → `/login`). Using a Claude subscription through Pi is governed by Anthropic's terms and is up to you.
+
+**Mix harnesses in one hank.** Any codon, loop, or hank can choose its harness with `"harness"`: `"pi"` (the default), `"omp"` (oh-my-pi via `HANKWEAVE_OMP`, which also becomes the default when set), or `"claude-code"` (Claude Code over the Agent Client Protocol). Operators can override every codon at runtime with `--harness <id>`, `HANKWEAVE_RUNTIME_HARNESS`, or `harness` in `hankweave.json`. Declare required harnesses in `requirements.harnesses` so `--validate` catches missing setups before a run starts; note that `continue-previous` stays within a single harness.
+
+**Claude Code over ACP.** Hankweave does not bundle Claude Code — you install the official ACP adapter yourself and keep full control over versions and credentials. Run `hankweave harness add claude-code` once (using `npm` or `bun`) to install the last-tested version of `@agentclientprotocol/claude-agent-acp` into `~/.hankweave/harnesses/claude-code/`, `hankweave harness list` to compare installed and last-tested versions (`harnesses/tested.json`), and `hankweave harness check claude-code` to verify startup, model access, and sign-in at zero cost. Claude Code runs under Anthropic's terms and authenticates through its own environment variables: `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` (from `claude setup-token` for a Claude subscription), or AWS credentials for `amazon-bedrock/…` models. Each execution gets an isolated Claude Code config directory so your personal `~/.claude` hooks, MCP servers, and sessions stay separate and reproducible.
+
+**Bring your own ACP agent.** Any other ACP v1 agent can be wired up in `hankweave.json` as a custom harness: `"harnesses": { "my-agent": { "command": ["/opt/bin/my-agent", "--acp"], "providers": ["openai"] } }`, and verified with `hankweave harness check my-agent --model openai/<model>`.
 
 </details>
 

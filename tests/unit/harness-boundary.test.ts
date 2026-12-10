@@ -42,6 +42,8 @@ const HARNESS_ALLOWED_IMPORTS = new Set([
   "types/state-types.ts",
   "types/types.ts",
   "utils.ts",
+  // The last-tested door versions, shipped in the package (server/harness/acp/tested.ts).
+  "../harnesses/tested.json",
 ]);
 
 function listTsFiles(dir: string): string[] {

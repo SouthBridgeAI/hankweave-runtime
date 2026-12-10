@@ -267,3 +267,89 @@ export class ExecutionPlanner {
     return CodonIdConstructor(`${originalId}#${iteration}`);
   }
 }
+
+/**
+ * The codons with every harness resolved: a codon naming none gets `fallback`
+ * (the run's default, pi or omp). The plan built from them records the
+ * harness each codon runs on, so a resumed execution can be held to it.
+ */
+export function pinCodonHarnesses(configs: CodonConfig[], fallback: string): CodonConfig[] {
+  const pin = (codon: Codon): Codon => ({ ...codon, harness: codon.harness ?? fallback });
+  return configs.map((config) =>
+    config.type === "loop" ? { ...config, codons: config.codons.map(pin) } : pin(config),
+  );
+}
+
+/** A codon of a saved plan that the current settings would run on another harness. */
+export interface HarnessChange {
+  codonId: CodonId;
+  /** The harness the saved plan records. */
+  was: string;
+  /** The harness the current settings give it. */
+  now: string;
+}
+
+/**
+ * The codons of a saved plan whose harness `configs` (pinned) would change.
+ * An entry recording no harness (a plan written before harnesses were
+ * recorded) or matching no codon of `configs` (an edited hank.json) is
+ * skipped.
+ */
+export function harnessChanges(
+  plan: readonly ExecutionCodonEntry[],
+  configs: readonly CodonConfig[],
+): HarnessChange[] {
+  return plan.flatMap((entry) => {
+    const was = entry.codon.harness;
+    const now = configFor(entry, configs)?.harness;
+    return was && now && was !== now ? [{ codonId: entry.codonId, was, now }] : [];
+  });
+}
+
+/** A resume refused because the current settings would move planned codons to another harness. */
+export class HarnessChangeError extends Error {
+  constructor(
+    executionId: string,
+    readonly changes: readonly HarnessChange[],
+  ) {
+    const moves = new Map<string, string[]>();
+    for (const { codonId, was, now } of changes) {
+      const move = `${was} → ${now}`;
+      moves.set(move, [...(moves.get(move) ?? []), codonId]);
+    }
+    const detail = [...moves].map(([move, ids]) => `  ${move}: ${ids.join(", ")}`).join("\n");
+    super(
+      `Execution ${executionId} can't resume on a different harness:\n${detail}\n` +
+        "A session one harness started can't be continued on another, so an execution keeps the " +
+        "harnesses it started with. Resume with the settings it ran with (--harness, " +
+        "HANKWEAVE_RUNTIME_HARNESS, hankweave.json `harness`, HANKWEAVE_OMP, and the hank's own " +
+        "`harness` fields), or start a new execution (`--new`).",
+    );
+    this.name = "HarnessChangeError";
+  }
+}
+
+/**
+ * Refuse to resume an execution on other harnesses than its saved plan
+ * records: a session one harness started can't be continued on another, and
+ * a plan run half on each fails partway, at the first continuation that
+ * crosses. Throws HarnessChangeError before anything runs, naming each change.
+ */
+export function assertHarnessesUnchanged(
+  plan: readonly ExecutionCodonEntry[],
+  configs: readonly CodonConfig[],
+  executionId: string,
+): void {
+  const changes = harnessChanges(plan, configs);
+  if (changes.length > 0) throw new HarnessChangeError(executionId, changes);
+}
+
+/** The codon config a plan entry was made from: a top-level codon, or a loop's codon by index. */
+function configFor(entry: ExecutionCodonEntry, configs: readonly CodonConfig[]): Codon | undefined {
+  const loop = entry.loopContext;
+  if (!loop) {
+    return configs.find((c): c is Codon => c.type !== "loop" && c.id === entry.codonId);
+  }
+  const config = configs.find((c) => c.type === "loop" && c.id === loop.loopId);
+  return config?.type === "loop" ? config.codons[loop.codonIndexInLoop] : undefined;
+}

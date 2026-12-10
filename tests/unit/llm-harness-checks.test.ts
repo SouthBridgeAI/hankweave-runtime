@@ -131,18 +131,28 @@ function fakeHarness(
 }
 
 const claude = (options: Parameters<typeof fakeHarness>[2] = {}) =>
-  fakeHarness("claude-agent-sdk", ["anthropic"], { label: "the Claude Agent SDK", ...options });
+  fakeHarness("claude-code", ["anthropic"], { label: "Claude Code", ...options });
 const pi = (options: Parameters<typeof fakeHarness>[2] = {}) =>
   fakeHarness("pi", ["anthropic", "deepseek", "openai", "openai-codex"], {
     label: "Pi",
     ...options,
   });
 
-function codon(id: string, model: string) {
-  return { id, name: id, model, continuationMode: "fresh", promptText: "x" };
+function codon(id: string, model: string, harness?: string) {
+  return {
+    id,
+    name: id,
+    model,
+    continuationMode: "fresh",
+    promptText: "x",
+    ...(harness ? { harness } : {}),
+  };
 }
 
-const hankOf = (models: string[]) => ({ hank: models.map((model, i) => codon(`c${i}`, model)) });
+/** A hank of one codon per model, ids c0, c1, …, each on `harness` when given. */
+const hankOf = (models: string[], harness?: string) => ({
+  hank: models.map((model, i) => codon(`c${i}`, model, harness)),
+});
 
 function load(raw: RawModelConfigs, options: Partial<ModelsLoadOptions> = {}): Promise<Models> {
   return Models.load({
@@ -260,7 +270,7 @@ describe("the pricing mapping never decides runnability", () => {
   it("hands the Claude check an exact catalog lookup", async () => {
     let knownToCatalog: HarnessCheckOptions["knownToCatalog"] | undefined;
     await load(
-      { hank: hankOf(["anthropic/claude-haiku-4-5"]) },
+      { hank: hankOf(["anthropic/claude-haiku-4-5"], "claude-code") },
       {
         harnesses: {
           codon: [

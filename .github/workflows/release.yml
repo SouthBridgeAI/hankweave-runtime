@@ -124,6 +124,30 @@ jobs:
       - name: Publish to npm
         run: npm publish --access public --loglevel verbose
 
+  # The documentation pipeline (SouthBridgeAI/hankweave-docs-hank) documents every published version: its release-docs
+  # workflow is started here, as the token's owner, so GitHub's failure email for that run is theirs. The token
+  # (DOCS_HANK_DISPATCH_TOKEN, a fine-grained PAT with Actions write on the pipeline repository only) can start workflows
+  # there and nothing else. Its own job after npm publish, so a failed start (an expired token, say) fails loudly here
+  # without holding back the executables or the GitHub release. This file is the public repository's release workflow
+  # (scripts/sync-public.ts copies public-release-files/ over the snapshot), so the job lives here, not in the private one.
+  start-docs:
+    name: Start the documentation run
+    needs: publish-npm
+    if: github.repository == 'SouthBridgeAI/hankweave-runtime'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Start release-docs on the pipeline repository
+        env:
+          GH_TOKEN: ${{ secrets.DOCS_HANK_DISPATCH_TOKEN }}
+          VERSION: ${{ needs.publish-npm.outputs.pkg_version }}
+        run: |
+          [ -n "$GH_TOKEN" ] || { echo "::error::DOCS_HANK_DISPATCH_TOKEN is not set; start the docs run by hand: Actions → release-docs on SouthBridgeAI/hankweave-docs-hank with version=$VERSION"; exit 1; }
+          gh workflow run release-docs.yml --repo SouthBridgeAI/hankweave-docs-hank -f "version=$VERSION" -f source=release \
+            || { echo "::error::could not start release-docs for $VERSION (check DOCS_HANK_DISPATCH_TOKEN's expiry); start it by hand: Actions → release-docs on SouthBridgeAI/hankweave-docs-hank with version=$VERSION"; exit 1; }
+          echo "docs run requested for $VERSION: https://github.com/SouthBridgeAI/hankweave-docs-hank/actions/workflows/release-docs.yml"
+
   build-executables:
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}

@@ -31,12 +31,16 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import type { TestedDoor } from "../server/harness/acp/tested.js";
 import {
   ALL_TIERS,
   DEFAULT_TIERS,
+  DOOR_REPORT_ENV,
+  type DoorReport,
   isTier,
   PROVIDER_KEY_ENV_VARS,
   resolveSuites,
+  SUITES,
   type SuiteSpec,
   type Tier,
 } from "../tests/suite-manifest.js";
@@ -658,6 +662,13 @@ async function runSuiteOnce(
   if (!childEnv.HANKWEAVE_CACHE_DIR) {
     childEnv.HANKWEAVE_CACHE_DIR = path.join(outDir, "cache", suite.id);
   }
+  // A certifying suite writes what it installed here; certifyDoors reads it
+  // back. Cleared per attempt, so a retry can't pass on a stale report.
+  if (suite.certifies) {
+    const reportPath = doorReportPath(outDir, suite.id);
+    fs.rmSync(reportPath, { force: true });
+    childEnv[DOOR_REPORT_ENV] = reportPath;
+  }
 
   const startedAt = Date.now();
   const { promise, resolve } = Promise.withResolvers<SuiteAttempt>();
@@ -1270,6 +1281,150 @@ for (const b of document.querySelectorAll(".toggle")) {
 </body></html>`;
 
   fs.writeFileSync(path.join(outDir, "report.html"), html);
+}
+
+// ─── Door certification (harnesses/tested.json) ──────────────────────
+//
+// tested.json records the last-tested versions of each known ACP door, and
+// `hankweave harness add` installs what it says. It must only ever change in
+// the commit of a run that verified it, so the runner writes it: after a run
+// in which EVERY suite that `certifies` a door passed with no skipped test,
+// the door's entry is rewritten from what those suites installed (each wrote
+// a DoorReport to $HANKWEAVE_TEST_DOOR_REPORT), plus this hankweave's version,
+// the suites, and the date. A partial run (a --filter that leaves one out, a
+// skipped credential) changes nothing and says why.
+
+const TESTED_PATH = path.join(ROOT, "harnesses", "tested.json");
+
+function doorReportPath(outDir: string, suiteId: string): string {
+  return path.join(outDir, "doors", `${suiteId}.json`);
+}
+
+/** One door some suite of this run certifies: its certifying suites, and what stops it. */
+export interface DoorCertification {
+  door: string;
+  /** Every suite in the manifest that certifies the door, sorted. */
+  suites: string[];
+  /** Why this run doesn't certify it; empty when it does. */
+  blockers: string[];
+}
+
+/**
+ * The doors this run touched (at least one of their certifying suites ran)
+ * and whether it certifies each: all of their certifying suites passed, ran
+ * tests, and skipped none.
+ */
+export function doorCertifications(
+  manifest: Array<Pick<SuiteSpec, "id" | "certifies">>,
+  results: Array<Pick<SuiteResult, "id" | "status" | "tests" | "skippedTests">>,
+): DoorCertification[] {
+  const doors = [...new Set(manifest.flatMap((s) => (s.certifies ? [s.certifies] : [])))].sort();
+  const certifications: DoorCertification[] = [];
+  for (const door of doors) {
+    const suites = manifest
+      .filter((s) => s.certifies === door)
+      .map((s) => s.id)
+      .sort();
+    if (!suites.some((id) => results.some((r) => r.id === id))) continue;
+    const blockers = suites.flatMap((id) => {
+      const result = results.find((r) => r.id === id);
+      if (!result) return [`${id} did not run`];
+      if (result.status !== "passed") return [`${id} ${result.status}`];
+      if (result.tests === 0) return [`${id} ran no tests`];
+      if (result.skippedTests > 0) return [`${id} skipped ${result.skippedTests} test(s)`];
+      return [];
+    });
+    certifications.push({ door, suites, blockers });
+  }
+  return certifications;
+}
+
+/**
+ * A door's new tested.json entry from its certifying suites' reports, which
+ * must all name the same versions (each suite installs on its own).
+ */
+export function testedEntry(
+  door: string,
+  reports: DoorReport[],
+  run: { hankweave: string; suites: string[]; date: string },
+): TestedDoor {
+  const versions = reports.map(({ door: reported, ...rest }) => {
+    if (reported !== door) throw new Error(`A report for '${reported}' among ${door}'s`);
+    return rest;
+  });
+  const [first] = versions;
+  if (!first) throw new Error(`No install reports for ${door}`);
+  const shape = (v: (typeof versions)[number]) => serializeTested(v);
+  const differing = versions.filter((v) => shape(v) !== shape(first));
+  if (differing.length > 0) {
+    throw new Error(
+      `${door}'s certifying suites installed different versions: ` +
+        [...new Set(versions.map((v) => shape(v).replace(/\s+/g, " ").trim()))].join(" vs "),
+    );
+  }
+  return { ...first, hankweave: run.hankweave, suites: [...run.suites].sort(), date: run.date };
+}
+
+/** Deterministic JSON: keys sorted at every depth, two-space indent, trailing newline. */
+export function serializeTested(value: unknown): string {
+  const sorted = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(sorted);
+    if (v && typeof v === "object") {
+      return Object.fromEntries(
+        Object.keys(v)
+          .sort()
+          .map((key) => [key, sorted((v as Record<string, unknown>)[key])]),
+      );
+    }
+    return v;
+  };
+  return `${JSON.stringify(sorted(value), null, 2)}\n`;
+}
+
+/** tested.json's text with one door's entry replaced; every other door kept. */
+export function updateTested(current: string, door: string, entry: TestedDoor): string {
+  const tested = JSON.parse(current) as Record<string, TestedDoor>;
+  return serializeTested({ ...tested, [door]: entry });
+}
+
+/**
+ * Rewrite tested.json for every door this run certifies; print why for the
+ * ones it touched but doesn't. Returns false when a certifying run couldn't be
+ * recorded (a report missing or inconsistent), which fails the run.
+ */
+function certifyDoors(outDir: string, results: SuiteResult[], date: string): boolean {
+  let ok = true;
+  for (const { door, suites, blockers } of doorCertifications(SUITES, results)) {
+    const label = `harnesses/tested.json (${door})`;
+    if (blockers.length > 0) {
+      console.log(gray(`${label}: unchanged — ${blockers.join("; ")}`));
+      continue;
+    }
+    try {
+      const reports = suites.map((id) => {
+        const file = doorReportPath(outDir, id);
+        if (!fs.existsSync(file)) throw new Error(`${id} passed but wrote no install report`);
+        return JSON.parse(fs.readFileSync(file, "utf-8")) as DoorReport;
+      });
+      const hankweave = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf-8"))
+        .version as string;
+      const entry = testedEntry(door, reports, { hankweave, suites, date });
+      fs.writeFileSync(
+        TESTED_PATH,
+        updateTested(fs.readFileSync(TESTED_PATH, "utf-8"), door, entry),
+      );
+      console.log(
+        green(
+          `${label}: certified ${entry.adapter.package}@${entry.adapter.version}, ` +
+            `${entry.agent.name} ${entry.agent.version} (${suites.length} suites, ${date})`,
+        ),
+      );
+    } catch (error) {
+      ok = false;
+      console.log(red(`${label}: not recorded — ${(error as Error).message}`));
+    }
+  }
+  return ok;
 }
 
 interface RunMeta {
@@ -1904,6 +2059,8 @@ async function main(): Promise<void> {
       console.log(yellow(`Limit breached (run continued): ${limitHit}`));
     }
   }
+  // The run date in local time, as YYYY-MM-DD.
+  const certified = certifyDoors(outDir, results, new Date(runStart).toLocaleDateString("en-CA"));
   console.log(`\nReport:  ${path.relative(ROOT, path.join(outDir, "report.html"))}`);
   console.log(`Summary: ${path.relative(ROOT, path.join(outDir, "summary.md"))}`);
   console.log(
@@ -1916,7 +2073,7 @@ async function main(): Promise<void> {
   }
   console.log("");
 
-  process.exit(meta.failed > 0 || skippedByLimit.length > 0 ? 1 : 0);
+  process.exit(meta.failed > 0 || skippedByLimit.length > 0 || !certified ? 1 : 0);
 }
 
 if (import.meta.main) {

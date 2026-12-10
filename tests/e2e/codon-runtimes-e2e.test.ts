@@ -448,12 +448,12 @@ describe("E2E: the same hank on both codon runtimes (pi, omp)", () => {
       runtime === "omp" ? "omp (needs HANKWEAVE_TEST_OMP)" : runtime,
       () => {
         test(
-          "runs both codons to completion and names its runtime at startup",
+          "runs both codons to completion and names its harness at startup",
           () => {
             const run = outcome(runtime);
             expect(run.exitCode, evidence(run)).toBe(0);
             const banner = stripVTControlCharacters(run.stdout);
-            expect(banner, evidence(run)).toMatch(new RegExp(`Runtime\\s+→\\s+${runtime}\\b`));
+            expect(banner, evidence(run)).toMatch(new RegExp(`Harness\\s+→\\s+${runtime}\\b`));
           },
           TEST_TIMEOUT_MS,
         );

@@ -1,22 +1,40 @@
 import fs from "node:fs";
 import path from "node:path";
-import { readRawHankJson } from "./config.js";
-import { OmpModelCheck, ompBinary, pi } from "./harness/index.js";
+import { z } from "zod";
+import { readRawHankJson, runtimeConfigSchema } from "./config.js";
+import {
+  AcpModelCheck,
+  allDoors,
+  configureAcpHarnesses,
+  defaultCodonHarness,
+  OmpModelCheck,
+  ompBinary,
+  pi,
+} from "./harness/index.js";
 import type { HarnessModelCheck, RawModelConfigs } from "./llm/index.js";
 import { AiSdkModelCheck } from "./sentinels/model-check.js";
 
 /**
- * The harnesses model validation asks (spec 72): codon models are offered
- * to the one codon runtime (omp when `HANKWEAVE_OMP` names one, else Pi, when
- * this build has it), and sentinel models to the AI SDK alone.
+ * The harnesses model validation asks (spec 72, spec 73): a codon model is
+ * offered to the check of the harness the codon runs on — pi (when this build
+ * has it), omp (when `HANKWEAVE_OMP` names one), or an ACP door (known ones,
+ * and hankweave.json's custom ones, configured at startup) — and sentinel
+ * models to the AI SDK alone. The default harness's check comes first.
  * Every entry point (run, --validate, replay, cleanup, pack, bundle
  * verification) builds its lists here.
  */
 export function codonHarnesses(): HarnessModelCheck[] {
   const omp = ompBinary();
-  if (omp) return [new OmpModelCheck(omp)];
-  // A build without pi and no omp: none (a run refuses at startup, server/index.ts).
-  return pi ? [pi.modelCheck()] : [];
+  const checks: HarnessModelCheck[] = [
+    ...(omp ? [new OmpModelCheck(omp)] : []),
+    ...(pi ? [pi.modelCheck()] : []),
+    ...allDoors().map((door) => new AcpModelCheck(door)),
+  ];
+  const fallback = defaultCodonHarness();
+  return [
+    ...checks.filter((check) => check.harness === fallback),
+    ...checks.filter((check) => check.harness !== fallback),
+  ];
 }
 
 export function sentinelHarnesses(): HarnessModelCheck[] {
@@ -55,4 +73,20 @@ export function readModelConfigs(hankPath: string, runtimeConfigPath?: string): 
     runtime: readJson(runtimeConfigPath ?? path.join(process.cwd(), "hankweave.json")),
     hankDir: path.dirname(path.resolve(hankPath)),
   };
+}
+
+/** The field prepareHarnesses reads from hankweave.json; the full schema reports anything else. */
+const rawRuntimeHarnessesSchema = z.object({ harnesses: z.unknown() }).partial();
+
+/**
+ * Before any model check (server/index.ts): hankweave.json's custom ACP
+ * harnesses. Hankweave never installs a harness itself: a missing one fails
+ * --validate and the model check with the `hankweave harness add` command.
+ *
+ * A malformed block is left out here; loadRuntimeConfig reports it.
+ */
+export function prepareHarnesses(runtimeConfig: unknown): void {
+  const runtime = rawRuntimeHarnessesSchema.safeParse(runtimeConfig).data ?? {};
+  const custom = runtimeConfigSchema.innerType().shape.harnesses.safeParse(runtime.harnesses);
+  configureAcpHarnesses({ custom: custom.success ? custom.data : undefined });
 }

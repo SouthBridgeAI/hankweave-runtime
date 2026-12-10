@@ -385,12 +385,13 @@ export class CodonRunner extends TypedEventEmitter<CodonRunnerEvents> {
   }
 
   /**
-   * Whether some harness runs this model (spec 72: the same predicate model
-   * validation routes by). False only for a plan persisted by an earlier
-   * version whose provider Pi does not run.
+   * Whether the codon's harness (`harness`, else the default) runs this
+   * model here (spec 72: the same predicate model validation routes by).
+   * False only for a plan persisted by an earlier version whose provider its
+   * harness does not run, or a harness this environment lacks.
    */
-  static canRun(model: ModelInfo): boolean {
-    return selectHarness(model) !== undefined;
+  static canRun(model: ModelInfo, harness?: string): boolean {
+    return selectHarness(model, harness) !== undefined;
   }
 
   /**

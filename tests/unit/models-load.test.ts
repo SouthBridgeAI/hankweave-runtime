@@ -83,8 +83,9 @@ function fakeHarness(
 }
 
 const PI_PROVIDERS = ["anthropic", "deepseek", "openai", "openai-codex", "zai"];
+const CLAUDE = "claude-code";
 const claude = (options: Parameters<typeof fakeHarness>[2] = {}) =>
-  fakeHarness("claude-agent-sdk", ["anthropic"], { label: "the Claude Agent SDK", ...options });
+  fakeHarness(CLAUDE, ["anthropic"], { label: "Claude Code", ...options });
 const pi = (options: Parameters<typeof fakeHarness>[2] = {}) =>
   fakeHarness("pi", PI_PROVIDERS, { label: "Pi", ...options });
 const aiSdk = (options: Parameters<typeof fakeHarness>[2] = {}) =>
@@ -101,6 +102,11 @@ function codon(id: string, model: string, extra: Record<string, unknown> = {}) {
 const hankOf = (models: string[], extra: Record<string, unknown> = {}) => ({
   hank: models.map((model, i) => codon(`c${i}`, model)),
   ...extra,
+});
+
+/** As hankOf, every codon naming the Claude Code harness. */
+const onClaude = (models: string[]) => ({
+  hank: models.map((model, i) => codon(`c${i}`, model, { harness: CLAUDE })),
 });
 
 function sentinel(id: string, model: string) {
@@ -248,32 +254,52 @@ describe("Models.load: stage ordering", () => {
     expect(calls).toEqual([]);
   });
 
-  it("routes to the first harness that runs the provider, and 'pi/' forces Pi", async () => {
+  it("asks only the check of the codon's own harness, the default when it names none", async () => {
     const models = await load({
-      hank: hankOf([
-        "anthropic/claude-haiku-4-5",
-        "pi/anthropic/claude-sonnet-4-5",
-        "deepseek/deepseek-v4-pro",
-      ]),
+      hank: {
+        hank: [
+          codon("claude", "anthropic/claude-haiku-4-5", { harness: CLAUDE }),
+          codon("default", "anthropic/claude-haiku-4-5"),
+          codon("forced", "pi/anthropic/claude-sonnet-4-5"),
+          codon("deepseek", "deepseek/deepseek-v4-pro"),
+          codon("contradicted", "pi/anthropic/claude-opus-4-6", { harness: CLAUDE }),
+          codon("missing", "anthropic/claude-haiku-4-5", { harness: "codex" }),
+        ],
+      },
     });
 
+    // Claude Code is listed first and runs anthropic, yet only the codon
+    // naming it is asked of it; 'pi/' on Claude Code and an absent harness
+    // are refused before any check.
     expect(calls.map((c) => [c.harness, c.target])).toEqual([
-      ["claude-agent-sdk", "anthropic/claude-haiku-4-5"],
+      [CLAUDE, "anthropic/claude-haiku-4-5"],
+      ["pi", "anthropic/claude-haiku-4-5"],
       ["pi", "anthropic/claude-sonnet-4-5"],
       ["pi", "deepseek/deepseek-v4-pro"],
     ]);
+    expect(
+      confirmed(models.check("anthropic/claude-haiku-4-5", "codon", CLAUDE)).harnessOverride,
+    ).toBeUndefined();
     expect(confirmed(models.check("anthropic/claude-haiku-4-5")).harnessOverride).toBeUndefined();
     const forced = confirmed(models.check("pi/anthropic/claude-sonnet-4-5"));
     expect(forced.harnessOverride).toBe("pi");
     expect(forced.provenance?.requestedAs).toBe("pi/anthropic/claude-sonnet-4-5");
+    expect(failed(models.check("pi/anthropic/claude-opus-4-6", "codon", CLAUDE))).toMatchObject({
+      kind: "bad-prefix",
+      stage: "name",
+      suggestions: ["anthropic/claude-opus-4-6"],
+    });
+    expect(failed(models.check("anthropic/claude-haiku-4-5", "codon", "codex")).kind).toBe(
+      "harness-unavailable",
+    );
 
-    // List order breaks the tie: Pi first takes anthropic too.
+    // List order decides nothing; defaultCodonHarness decides a codon naming none.
     calls = [];
     await load(
       { hank: hankOf(["anthropic/claude-haiku-4-5"]) },
-      { harnesses: { codon: [pi(), claude()], sentinel: [aiSdk()] } },
+      { harnesses: { codon: [pi(), claude()], sentinel: [aiSdk()] }, defaultCodonHarness: CLAUDE },
     );
-    expect(calls.map((c) => c.harness)).toEqual(["pi"]);
+    expect(calls.map((c) => c.harness)).toEqual([CLAUDE]);
   });
 });
 
@@ -603,6 +629,7 @@ describe("Models.load: sentinel models", () => {
       overrides: { model: "anthropic/claude-haiku-4-5" },
       hank: [
         codon("c0", "zai/glm-5", {
+          harness: CLAUDE,
           sentinels: [
             { sentinelConfig: sentinel("inline", "anthropic/claude-sonnet-4-5") },
             { sentinelConfig: "sentinels/judge.json" },
@@ -632,7 +659,7 @@ describe("Models.load: sentinel models", () => {
       { harnesses: { codon: [claude(), pi()], sentinel: [keylessOpenAi()] } },
     );
 
-    expect(targets("claude-agent-sdk")).toEqual(["anthropic/claude-haiku-4-5"]);
+    expect(targets(CLAUDE)).toEqual(["anthropic/claude-haiku-4-5"]);
     expect(targets("pi")).toEqual([]);
     expect(targets("ai-sdk")).toEqual(["anthropic/claude-sonnet-4-5", "openai/gpt-5.6-sol"]);
     expect(models.check("anthropic/claude-sonnet-4-5", "sentinel").ok).toBe(true);
@@ -755,7 +782,12 @@ describe("Models.load: stage 3 pricing", () => {
     };
     const models = await load(
       {
-        hank: hankOf(["anthropic/claude-haiku-4-5", ...Object.keys(rows)]),
+        hank: {
+          hank: [
+            codon("haiku", "anthropic/claude-haiku-4-5", { harness: CLAUDE }),
+            ...Object.keys(rows).map((model, i) => codon(`c${i}`, model)),
+          ],
+        },
       },
       {
         harnesses: {
@@ -765,7 +797,7 @@ describe("Models.load: stage 3 pricing", () => {
       },
     );
 
-    const haiku = confirmed(models.check("anthropic/claude-haiku-4-5"));
+    const haiku = confirmed(models.check("anthropic/claude-haiku-4-5", "codon", CLAUDE));
     expect(haiku.provenance?.confidence).toBe("registry");
     expect(haiku.cost).toEqual(bundled("anthropic", "claude-haiku-4-5").cost);
     expect(haiku.provenance?.evidence).toBe("catalog");
@@ -1212,7 +1244,7 @@ describe("Models.load: adoption", () => {
 describe("Models.load: harness answers", () => {
   it("reports a harness check that throws as harness-unavailable", async () => {
     const models = await load(
-      { hank: hankOf(["anthropic/claude-haiku-4-5"]) },
+      { hank: onClaude(["anthropic/claude-haiku-4-5"]) },
       {
         harnesses: {
           codon: [
@@ -1228,10 +1260,10 @@ describe("Models.load: harness answers", () => {
       },
     );
 
-    const result = failed(models.check("anthropic/claude-haiku-4-5"));
+    const result = failed(models.check("anthropic/claude-haiku-4-5", "codon", CLAUDE));
     expect(result).toMatchObject({ kind: "harness-unavailable", stage: "harness" });
     expect(result.message).toBe(
-      "the Claude Agent SDK failed while checking 'anthropic/claude-haiku-4-5': CLI crashed",
+      "Claude Code failed while checking 'anthropic/claude-haiku-4-5': CLI crashed",
     );
   });
 
@@ -1258,23 +1290,25 @@ describe("Models.load: harness answers", () => {
   it("saves a model-list answer to probes.json and takes the record from the rebuilt catalog", async () => {
     const catalogDir = path.join(tmp, "catalog");
     const models = await load(
-      { hank: hankOf(["anthropic/claude-probed-1"]) },
+      { hank: onClaude(["anthropic/claude-probed-1"]) },
       { harnesses: { codon: [probing(), pi()], sentinel: [aiSdk()] } },
     );
 
     const saved = JSON.parse(fs.readFileSync(path.join(catalogDir, "probes.json"), "utf-8"));
     expect(saved.records).toEqual([probe]);
-    const model = confirmed(models.check("anthropic/claude-probed-1"));
+    const model = confirmed(models.check("anthropic/claude-probed-1", "codon", CLAUDE));
     expect(model.provenance?.confidence).toBe("provisional");
     expect(model.provenance?.source).toStartWith("anthropic GET /v1/models/claude-probed-1");
     expect(model.provenance?.evidence).toBe("anthropic GET /v1/models");
 
     // The next startup finds it in the catalog.
     const again = await load(
-      { hank: hankOf(["anthropic/claude-probed-1"]) },
+      { hank: onClaude(["anthropic/claude-probed-1"]) },
       { harnesses: { codon: [probing(), pi()], sentinel: [aiSdk()] } },
     );
-    expect(confirmed(again.check("anthropic/claude-probed-1")).provenance).toMatchObject({
+    expect(
+      confirmed(again.check("anthropic/claude-probed-1", "codon", CLAUDE)).provenance,
+    ).toMatchObject({
       confidence: "provisional",
       evidence: "catalog",
     });
@@ -1285,7 +1319,7 @@ describe("Models.load: harness answers", () => {
     // A directory where probes.json belongs: no rename lands over it.
     fs.mkdirSync(path.join(catalogDir, "probes.json"), { recursive: true });
     const models = await load(
-      { hank: hankOf(["anthropic/claude-probed-1"]) },
+      { hank: onClaude(["anthropic/claude-probed-1"]) },
       { harnesses: { codon: [probing(), pi()], sentinel: [aiSdk()] } },
     );
 
@@ -1293,20 +1327,27 @@ describe("Models.load: harness answers", () => {
     expect(models.problems()[0]).toStartWith(
       `Model catalog: anthropic confirmed 'claude-probed-1', but the result could not be saved to ${path.join(catalogDir, "probes.json")}:`,
     );
-    expect(confirmed(models.check("anthropic/claude-probed-1")).provenance?.confidence).toBe(
-      "harness",
-    );
+    expect(
+      confirmed(models.check("anthropic/claude-probed-1", "codon", CLAUDE)).provenance?.confidence,
+    ).toBe("harness");
   });
 });
 
 describe("Models: reports", () => {
   it("prints each confirmed model with its evidence, and each rejection with its origin", async () => {
-    const models = await load({ hank: hankOf(["anthropic/claude-haiku-4-5", "sonnet"]) });
+    const models = await load({
+      hank: {
+        hank: [
+          codon("c0", "anthropic/claude-haiku-4-5", { harness: CLAUDE }),
+          codon("c1", "sonnet"),
+        ],
+      },
+    });
 
     const report = models.report();
     expect(report[0]).toBe("Models");
     expect(report[1]).toMatch(
-      /^ {2}anthropic\/claude-haiku-4-5 → anthropic\/claude-haiku-4-5 {2}claude-agent-sdk {2}registry /,
+      /^ {2}anthropic\/claude-haiku-4-5 → anthropic\/claude-haiku-4-5 {2}claude-code {2}registry /,
     );
     expect(report[2]?.trim()).toStartWith("confirmed by catalog");
     expect(report.at(-1)).toBe(`! codon 'c1': ${failed(models.check("sonnet")).message}`);

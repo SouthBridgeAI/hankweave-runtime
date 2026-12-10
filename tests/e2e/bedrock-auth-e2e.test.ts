@@ -302,10 +302,10 @@ describe("Bedrock auth-scheme acceptance matrix", () => {
     expect(startupError).toBeDefined();
     // The launch helper throws ServerLaunchError with the server's stderr —
     // the mapped guidance lives there: the harness check rejects the model
-    // before the hank parses ("Invalid model '…': No AWS credentials …").
+    // before the hank parses ("Can't run '…': No AWS credentials …").
     expect(startupError).toBeInstanceOf(ServerLaunchError);
     const stderr = (startupError as ServerLaunchError).stderr;
-    expect(stderr).toContain("Invalid model 'amazon-bedrock/");
+    expect(stderr).toContain("Can't run 'amazon-bedrock/");
     // Pi's credential check (checkPiModel), now the only harness check.
     expect(stderr).toContain("No AWS credentials visible to pi for Bedrock");
     expect(stderr).toContain("AWS_BEARER_TOKEN_BEDROCK");

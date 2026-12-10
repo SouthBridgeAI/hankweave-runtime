@@ -142,10 +142,23 @@
                 "type": "string"
               },
               "description": "Host programs (bare names, resolved on PATH) that must be installed for this hank to run, e.g. [\"bun\", \"jq\"]. The runtime checks these before the run starts but never infers them from commands: hank authors — human or agent — are responsible for keeping this list current as rigSetup, beforeCopy, and other commands change."
+            },
+            "harnesses": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9-]{0,39}$"
+              },
+              "description": "Harnesses this hank needs, e.g. [\"claude-code\"]. --validate and startup check each is available (pi in this build, HANKWEAVE_OMP set for omp, an installed adapter for an ACP harness) and print the `hankweave harness add` command for one that is missing."
             }
           },
           "additionalProperties": false,
           "description": "Requirements that must be met for this hank to run (optional)"
+        },
+        "harness": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,39}$",
+          "description": "Harness for every codon that names none and isn't in a loop that names one (see a codon's `harness`)."
         },
         "globalSystemPromptFile": {
           "anyOf": [
@@ -326,6 +339,11 @@
                     "type": "string",
                     "minLength": 1,
                     "description": "Model for this codon, as '<provider>/<model>' exactly as the harness that runs it knows it ('anthropic/claude-sonnet-5-5', 'openai-codex/gpt-5.6-sol', 'openrouter/moonshotai/kimi-k3'), or 'pi/<provider>/<model>' to run it through Pi. Case-sensitive; no shortcuts. A model is accepted once its harness confirms it can run it; anything else fails validation with ids to use instead."
+                  },
+                  "harness": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9-]{0,39}$",
+                    "description": "Harness this codon runs on: 'pi' (the default), 'omp', 'claude-code' (Claude Code over ACP; install it with `hankweave harness add claude-code`), or a harness hankweave.json declares. Overrides its loop's and the hank's `harness`; --harness, HANKWEAVE_RUNTIME_HARNESS and hankweave.json `harness` override it. Without any, codons run on pi, or on omp when HANKWEAVE_OMP is set."
                   },
                   "continuationMode": {
                     "type": "string",
@@ -1404,6 +1422,11 @@
                     ],
                     "description": "Termination condition for the loop"
                   },
+                  "harness": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9-]{0,39}$",
+                    "description": "Harness for this loop's codons that name none (see a codon's `harness`)."
+                  },
                   "codons": {
                     "type": "array",
                     "items": {
@@ -1469,6 +1492,11 @@
                           "type": "string",
                           "minLength": 1,
                           "description": "Model for this codon, as '<provider>/<model>' exactly as the harness that runs it knows it ('anthropic/claude-sonnet-5-5', 'openai-codex/gpt-5.6-sol', 'openrouter/moonshotai/kimi-k3'), or 'pi/<provider>/<model>' to run it through Pi. Case-sensitive; no shortcuts. A model is accepted once its harness confirms it can run it; anything else fails validation with ids to use instead."
+                        },
+                        "harness": {
+                          "type": "string",
+                          "pattern": "^[a-z][a-z0-9-]{0,39}$",
+                          "description": "Harness this codon runs on: 'pi' (the default), 'omp', 'claude-code' (Claude Code over ACP; install it with `hankweave harness add claude-code`), or a harness hankweave.json declares. Overrides its loop's and the hank's `harness`; --harness, HANKWEAVE_RUNTIME_HARNESS and hankweave.json `harness` override it. Without any, codons run on pi, or on omp when HANKWEAVE_OMP is set."
                         },
                         "continuationMode": {
                           "type": "string",

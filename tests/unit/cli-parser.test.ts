@@ -834,32 +834,13 @@ describe("parseCliArgs", () => {
     expect(result.ignoreDataMismatch).toBe(true);
   });
 
-  test("the removed proxy flags are accepted, recorded as ignored, and change no setting", () => {
-    const result = parseCliArgs([
-      "./data",
-      "--proxy",
-      "--without-proxy",
-      "--anthropic-base-url",
-      "http://localhost:9999",
-    ]);
-    expect(result.dataPath).toBe("./data");
-    expect(result.removedProxyFlags).toEqual([
-      "--proxy",
-      "--without-proxy",
-      "--anthropic-base-url",
-    ]);
-    expect(result).not.toHaveProperty("anthropicBaseUrl");
-    expect(result).not.toHaveProperty("withoutProxy");
-  });
-
-  test("--anthropic-base-url=<url> is recorded as ignored too", () => {
-    expect(parseCliArgs(["--anthropic-base-url=http://x"]).removedProxyFlags).toEqual([
-      "--anthropic-base-url",
-    ]);
-  });
-
-  test("without the proxy flags nothing is recorded", () => {
-    expect(parseCliArgs(["./data"]).removedProxyFlags).toBeUndefined();
+  test.each<[string, string[]]>([
+    ["--proxy", ["--proxy"]],
+    ["--without-proxy", ["--without-proxy"]],
+    ["--anthropic-base-url", ["--anthropic-base-url", "http://localhost:9999"]],
+    ["--anthropic-base-url", ["--anthropic-base-url=http://x"]],
+  ])("the removed proxy flag %s is refused by name", (name, flag) => {
+    expect(() => parseCliArgs(["./data", ...flag])).toThrow(`'${name}' was removed`);
   });
 
   // Complex combination test
@@ -1292,12 +1273,6 @@ describe("help/parser parity", () => {
     const row = rows.find((r) => r.flags.includes("--ignore-data-mismatch"));
     expect(row).toBeDefined();
     expect(row?.line).toContain("Deprecated");
-  });
-
-  test("the removed proxy flags' rows are marked deprecated", () => {
-    for (const flag of ["--proxy", "--without-proxy", "--anthropic-base-url"]) {
-      expect(rows.find((r) => r.flags.includes(flag))?.line).toContain("Deprecated");
-    }
   });
 });
 

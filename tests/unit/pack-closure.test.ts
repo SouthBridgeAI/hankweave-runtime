@@ -1395,6 +1395,13 @@ describe("schema-drift canary (codebase-delta item 3, issue 06)", () => {
     "codon.description",
     "codon.id",
     "codon.model",
+    // Harness ids (spec 73): names of harnesses ("pi", "claude-code"), never a
+    // path or command; a hank can't name a command a harness runs.
+    "codon.harness",
+    "hankFile.harness",
+    "hankFile.requirements.harnesses",
+    "loop.codons.harness",
+    "loop.harness",
     "codon.name",
     "codon.sentinels.sentinelConfig.description",
     "codon.sentinels.sentinelConfig.id",

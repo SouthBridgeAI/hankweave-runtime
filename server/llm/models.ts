@@ -3,7 +3,7 @@ import {
   isModelCatalogOffline,
   recordConfiguredNoOnlineModelChecks,
 } from "../model-catalog-settings.js";
-import { PI_HARNESS, pricingProviderId } from "../provider-ids.js";
+import { OMP_HARNESS, PI_HARNESS, pricingProviderId } from "../provider-ids.js";
 import type { ProbeRecord } from "../provider-probe.js";
 import { Logger } from "../utils.js";
 import { type BuiltCatalog, familyKey } from "./internal/catalog-build.js";
@@ -48,7 +48,17 @@ export interface ModelsLoadOptions {
   raw: RawModelConfigs;
   /** `--model` from the command line. */
   cliModel?: string;
-  /** Ordered: the first harness whose `runs` is true wins. */
+  /** `--harness` from the command line. */
+  cliHarness?: string;
+  /**
+   * The harness a codon naming none runs on (pi, or omp when HANKWEAVE_OMP
+   * is set); dispatch resolves it the same way. Default "pi".
+   */
+  defaultCodonHarness?: string;
+  /**
+   * Codon checks are offered to the check whose `harness` is the codon's
+   * (explicit or default); sentinels, to the first that runs the provider.
+   */
   harnesses: { codon: readonly HarnessModelCheck[]; sentinel: readonly HarnessModelCheck[] };
   /** Process env with the HANKWEAVE_ pass-through applied; codon env blocks overlay it per codon. */
   env: NodeJS.ProcessEnv;
@@ -71,17 +81,21 @@ export interface ModelsLoadOptions {
 
 export interface ModelsParseOptions {
   harnesses: { codon: readonly HarnessModelCheck[]; sentinel: readonly HarnessModelCheck[] };
+  /** As ModelsLoadOptions.defaultCodonHarness. */
+  defaultCodonHarness?: string;
   catalogDir?: string;
   /** Bundled data only: no cache directory read (tests). */
   bundledOnly?: boolean;
   logger?: Logger;
 }
 
-/** One distinct (use, spelling) and everywhere it was written. */
+/** One distinct (use, harness, spelling) and everywhere it was written. */
 interface Entry {
   key: string;
   spelling: string;
   use: ModelUse;
+  /** A codon entry's harness (explicit or the default); undefined for sentinels. */
+  harness?: string;
   occurrences: ModelOccurrence[];
 }
 
@@ -132,7 +146,12 @@ class BufferedLogger extends Logger {
 }
 const ADOPTABLE = new Set(["registry", "user"]);
 
-const keyOf = (use: ModelUse, spelling: string) => `${use}\u0000${spelling}`;
+/** A codon spelling is checked once per harness it runs on; a sentinel's has none. */
+const keyOf = (use: ModelUse, spelling: string, harness?: string) =>
+  `${use}\u0000${harness ?? ""}\u0000${spelling}`;
+/** Whether a result key is for this use and spelling, under any harness. */
+const keyIsFor = (key: string, use: ModelUse, spelling: string) =>
+  key.startsWith(`${use}\u0000`) && key.endsWith(`\u0000${spelling}`);
 const lineOf = (modelId: string) => modelId.toLowerCase().split(/[-_.]/)[0] ?? "";
 
 /** A stable identity for a codon env block, so equal envs share a check. */
@@ -225,6 +244,13 @@ function failure(
   return { ok: false, kind, message, suggestions, stage };
 }
 
+/** A rejected entry's report line: where it was written, and whether a sentinel is skipped for it. */
+function rejectionLine(entry: Entry, result: Exclude<ModelCheck, { ok: true }>): string {
+  const origins = [...new Set(entry.occurrences.map((o) => o.origin))].join(", ");
+  const skipped = entry.use === "sentinel" && result.stage === "harness";
+  return `! ${origins}: ${result.message}${skipped ? " (the sentinel will be skipped)" : ""}`;
+}
+
 export class Models {
   private static installed: Models | undefined;
 
@@ -246,6 +272,8 @@ export class Models {
     /** Parse mode answers any spelling on demand; run mode only prepared ones. */
     private readonly parseMode: boolean,
     private logger?: Logger,
+    /** The harness a codon naming none runs on. */
+    private readonly defaultCodonHarness: string = PI_HARNESS,
   ) {
     this.index = this.indexFor(built);
     this.problemList.push(...built.problems);
@@ -258,6 +286,7 @@ export class Models {
     const logger = options.logger ?? new BufferedLogger();
     const sources = collectModelSources(options.raw, {
       cliModel: options.cliModel,
+      cliHarness: options.cliHarness,
       env: options.env,
     });
     // Before anything reads it: Pi's refreshes at codon start follow
@@ -275,6 +304,7 @@ export class Models {
       options.harnesses,
       !options.prerequisites,
       logger,
+      options.defaultCodonHarness,
     );
     models.problemList.unshift(...sources.problems);
     const ctx: RunContext = {
@@ -311,7 +341,13 @@ export class Models {
           offline: true,
           logger: options.logger,
         }).build(layer ? [layer] : []);
-    const models = new Models(built, options.harnesses, true, options.logger);
+    const models = new Models(
+      built,
+      options.harnesses,
+      true,
+      options.logger,
+      options.defaultCodonHarness,
+    );
     Models.install(models);
     return models;
   }
@@ -338,19 +374,24 @@ export class Models {
 
   // === Queries ===
 
-  /** The result for a spelling and its use: a synchronous read of what load prepared. */
-  check(spelling: string, use: ModelUse = "codon"): ModelCheck {
-    const key = keyOf(use, spelling);
+  /**
+   * The result for a spelling, its use and (for a codon) the harness it runs
+   * on: a synchronous read of what load prepared. A codon naming no harness
+   * runs on the run's default.
+   */
+  check(spelling: string, use: ModelUse = "codon", harness?: string): ModelCheck {
+    const harnessId = use === "codon" ? (harness ?? this.defaultCodonHarness) : undefined;
+    const key = keyOf(use, spelling, harnessId);
     const prepared = this.results.get(key);
     if (prepared) return prepared;
     if (this.parseMode) {
-      const result = this.checkOffline(spelling, use);
+      const result = this.checkOffline(spelling, use, harnessId);
       this.results.set(key, result);
       return result;
     }
     return failure(
       "unprepared",
-      `Model '${spelling}' (${use}) was not checked at startup. This is a hankweave bug: ` +
+      `Model '${spelling}' (${use}${harnessId ? ` on ${harnessId}` : ""}) was not checked at startup. This is a hankweave bug: ` +
         "the model pre-pass did not collect every place a model is written.",
       [],
       "name",
@@ -359,10 +400,12 @@ export class Models {
 
   /** Exact catalog lookup ("provider", "model"), or a record a harness confirmed for `use`. */
   get(provider: string, modelId: string, use: ModelUse = "codon"): ModelInfo | undefined {
-    // A spelling this use rejected stays rejected, whatever the catalog
-    // learned since (a probe another use triggered rebuilds it).
-    const own = this.results.get(keyOf(use, `${provider}/${modelId}`));
-    if (own && !own.ok) return undefined;
+    // A spelling this use rejected on every harness it was checked on stays
+    // rejected, whatever the catalog learned since (a probe another use
+    // triggered rebuilds it).
+    const spelling = `${provider}/${modelId}`;
+    const own = [...this.results].filter(([key]) => keyIsFor(key, use, spelling));
+    if (own.length > 0 && own.every(([, result]) => !result.ok)) return undefined;
     const listed = this.listedFor(use, provider, modelId)
       ? this.index.get(provider, modelId)
       : undefined;
@@ -378,15 +421,11 @@ export class Models {
       const result = this.results.get(key);
       if (!result) continue;
       if (!result.ok) {
-        const origins = [...new Set(entry.occurrences.map((o) => o.origin))].join(", ");
-        const skipped = entry.use === "sentinel" && result.stage === "harness";
-        rejections.push(
-          `! ${origins}: ${result.message}${skipped ? " (the sentinel will be skipped)" : ""}`,
-        );
+        rejections.push(rejectionLine(entry, result));
         continue;
       }
       if (!entry.occurrences.some((o) => o.effective)) continue;
-      const identity = `${entry.use}:${entry.spelling}`;
+      const identity = `${entry.use}:${entry.harness ?? ""}:${entry.spelling}`;
       if (seen.has(identity)) continue;
       seen.add(identity);
       rows.push({ model: result.model, harness: this.harnessOf.get(key) ?? "?", use: entry.use });
@@ -423,10 +462,60 @@ export class Models {
     return use === "codon" ? this.harnesses.codon : this.harnesses.sentinel;
   }
 
-  /** Stage 1: "pi/" forces Pi; otherwise the first harness for the use that runs it. */
-  private route(parsed: ParsedSpelling, use: ModelUse): HarnessModelCheck | undefined {
-    const list = this.harnessesFor(use);
-    if (parsed.piForced) return list.find((h) => h.harness === PI_HARNESS);
+  /**
+   * The checks a spelling may be offered to: for a codon, the one whose
+   * `harness` is the codon's (explicit or default), or the failure when this
+   * run has no such harness or the spelling's "pi/" contradicts it; for a
+   * sentinel, every sentinel check, in routing order.
+   */
+  private candidates(
+    spelling: string,
+    use: ModelUse,
+    harnessId: string | undefined,
+  ): readonly HarnessModelCheck[] | ModelCheck {
+    if (use !== "codon" || harnessId === undefined) return this.harnessesFor(use);
+    if (
+      spelling.startsWith(`${PI_HARNESS}/`) &&
+      harnessId !== PI_HARNESS &&
+      harnessId !== OMP_HARNESS
+    ) {
+      return failure(
+        "bad-prefix",
+        `'${spelling}': the '${PI_HARNESS}/' prefix runs a model on pi (or omp), but this codon's harness is '${harnessId}'. Write '<provider>/<model>'.`,
+        [spelling.substring(PI_HARNESS.length + 1)],
+        "name",
+      );
+    }
+    const check = this.harnesses.codon.find((h) => h.harness === harnessId);
+    if (check) return [check];
+    return this.unavailableHarness(harnessId);
+  }
+
+  /** The failure for a codon harness this run does not have, with what it has and how to get it. */
+  private unavailableHarness(harnessId: string): ModelCheck {
+    const available = this.harnesses.codon.map((h) => h.harness).join(", ") || "none";
+    const hint =
+      harnessId === OMP_HARNESS
+        ? " Set HANKWEAVE_OMP to an omp binary to run codons on omp."
+        : harnessId === PI_HARNESS
+          ? " This hankweave was built without pi."
+          : " A custom harness is declared in hankweave.json `harnesses`.";
+    return failure(
+      "harness-unavailable",
+      `No harness '${harnessId}' runs codons here (available: ${available}).${hint}`,
+      [],
+      "name",
+    );
+  }
+
+  /** Stage 1: "pi/" forces a pi (pi, or omp standing in for it); otherwise the first candidate that runs it. */
+  private route(
+    parsed: ParsedSpelling,
+    list: readonly HarnessModelCheck[],
+  ): HarnessModelCheck | undefined {
+    if (parsed.piForced) {
+      return list.find((h) => h.harness === PI_HARNESS || h.harness === OMP_HARNESS);
+    }
     return list.find((h) => h.runs(parsed.provider, parsed.modelId));
   }
 
@@ -478,7 +567,7 @@ export class Models {
    */
   private confirmedRecord(provider: string, modelId: string, use: ModelUse): ModelInfo | undefined {
     for (const [key, result] of this.results) {
-      if (!result.ok || !key.startsWith(keyOf(use, ""))) continue;
+      if (!result.ok || !key.startsWith(`${use}\u0000`)) continue;
       const entry = this.entries.get(key);
       if (entry && !entry.occurrences.some((o) => o.effective)) continue;
       if (result.model.providerId === provider && result.model.modelId === modelId) {
@@ -488,10 +577,12 @@ export class Models {
     return undefined;
   }
 
-  /** Group occurrences by (use, spelling) and run stages 0–2 for each, concurrently. */
+  /** Group occurrences by (use, harness, spelling) and run stages 0–2 for each, concurrently. */
   private async prepare(occurrences: readonly ModelOccurrence[], ctx: RunContext): Promise<void> {
     for (const occurrence of occurrences) {
-      const key = keyOf(occurrence.use, occurrence.spelling);
+      const harness =
+        occurrence.use === "codon" ? (occurrence.harness ?? this.defaultCodonHarness) : undefined;
+      const key = keyOf(occurrence.use, occurrence.spelling, harness);
       const entry = this.entries.get(key);
       if (entry) entry.occurrences.push(occurrence);
       else {
@@ -499,6 +590,7 @@ export class Models {
           key,
           spelling: occurrence.spelling,
           use: occurrence.use,
+          harness,
           occurrences: [occurrence],
         });
       }
@@ -553,18 +645,23 @@ export class Models {
 
   /** Stages 0–2 for one entry; the confirmation, or undefined when it failed or needs no stage 3 now. */
   private async stages(entry: Entry, ctx: RunContext): Promise<Confirmed | undefined> {
+    const list = this.candidates(entry.spelling, entry.use, entry.harness);
+    if (!Array.isArray(list)) {
+      this.results.set(entry.key, list as ModelCheck);
+      return undefined;
+    }
     const parsed = parseSpelling(entry.spelling, {
       index: this.index,
-      harnesses: this.harnessesFor(entry.use),
+      harnesses: list,
       use: entry.use,
     });
     if (!parsed.ok) {
       this.results.set(entry.key, failure(parsed.kind, parsed.message, parsed.suggestions, "name"));
       return undefined;
     }
-    const harness = this.route(parsed, entry.use);
+    const harness = this.route(parsed, list);
     if (!harness) {
-      // parseSpelling refuses a provider no harness runs; unreachable.
+      // parseSpelling refuses a provider no candidate runs; unreachable.
       this.results.set(
         entry.key,
         failure("unrunnable-provider", `No harness runs '${entry.spelling}'.`, [], "name"),
@@ -581,7 +678,20 @@ export class Models {
       };
     }
     if (!ctx.prerequisites) return this.parseModeStage(entry, parsed, harness);
+    return this.harnessStagePerEnv(entry, parsed, harness, effective, ctx);
+  }
 
+  /**
+   * Stage 2 once per distinct codon env among the effective occurrences; the
+   * last confirmation, or undefined as soon as one env fails.
+   */
+  private async harnessStagePerEnv(
+    entry: Entry,
+    parsed: ParsedSpelling,
+    harness: HarnessModelCheck,
+    effective: ModelOccurrence[],
+    ctx: RunContext,
+  ): Promise<Confirmed | undefined> {
     const envs = new Map<string, ModelOccurrence>();
     for (const occurrence of effective) {
       const fingerprint = envFingerprint(occurrence.codonEnv);
@@ -1028,20 +1138,23 @@ export class Models {
   }
 
   /** Synchronous stages for parse mode: 0, membership, 3. */
-  private checkOffline(spelling: string, use: ModelUse): ModelCheck {
+  private checkOffline(spelling: string, use: ModelUse, harnessId?: string): ModelCheck {
     const entry: Entry = {
-      key: keyOf(use, spelling),
+      key: keyOf(use, spelling, harnessId),
       spelling,
       use,
-      occurrences: [{ spelling, use, origin: "config", effective: true }],
+      harness: harnessId,
+      occurrences: [{ spelling, use, origin: "config", effective: true, harness: harnessId }],
     };
+    const list = this.candidates(spelling, use, harnessId);
+    if (!Array.isArray(list)) return list as ModelCheck;
     const parsed = parseSpelling(spelling, {
       index: this.index,
-      harnesses: this.harnessesFor(use),
+      harnesses: list,
       use,
     });
     if (!parsed.ok) return failure(parsed.kind, parsed.message, parsed.suggestions, "name");
-    const harness = this.route(parsed, use);
+    const harness = this.route(parsed, list);
     if (!harness)
       return failure("unrunnable-provider", `No harness runs '${spelling}'.`, [], "name");
     const confirmed = this.parseModeStage(entry, parsed, harness);

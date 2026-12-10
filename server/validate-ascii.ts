@@ -193,6 +193,11 @@ function formatCodonDetails(
     coloredValue: coloredModel,
   });
 
+  // Harness, when the codon (or its loop, hank or operator) names one (spec 73)
+  if (codon.harness) {
+    fields.push({ key: "harness", value: codon.harness, priority: 95 });
+  }
+
   // Continuation mode (high priority)
   const modeValue = codon.continuationMode === "fresh" ? "fresh" : "continue";
   fields.push({ key: "mode", value: modeValue, priority: 90 });

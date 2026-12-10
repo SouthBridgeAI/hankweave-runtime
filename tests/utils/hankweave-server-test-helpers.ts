@@ -234,6 +234,13 @@ export interface LaunchServerOptions {
   /** Additional CLI args to append to the server command */
   extraArgs?: string[];
   /**
+   * Harness for every codon (`--harness <id>`): pi, omp, claude-code, or one
+   * the `hankweave.json` in `cwd` declares under `harnesses`. Omitted, each
+   * codon runs on its own harness or the default (pi, or omp when
+   * HANKWEAVE_OMP is set).
+   */
+  harness?: string;
+  /**
    * Environment variables to remove from the child's environment entirely.
    *
    * `env` can only ever *set* a value, and some checks in the runtime key off a
@@ -610,6 +617,7 @@ export async function launchHankweave(options: LaunchServerOptions): Promise<Lau
       "--port",
       String(activePort),
       ...(options.replayDir ? ["--replay", path.resolve(cwd, options.replayDir)] : []),
+      ...(options.harness ? ["--harness", options.harness] : []),
       ...(options.extraArgs ?? []),
     ];
 

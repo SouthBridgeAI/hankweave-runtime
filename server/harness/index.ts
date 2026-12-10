@@ -15,12 +15,38 @@
  */
 
 /**
+ * ACP doors (spec 73): the registry and hankweave.json's custom harnesses, for
+ * startup and validation; install and status, for `hankweave harness`
+ * (server/harness-command.ts), --validate and the banner.
+ */
+export {
+  type AcpDoor,
+  allDoors,
+  configureAcpHarnesses,
+  doorFor,
+  KNOWN_DOORS,
+  signInLines,
+  signInSentence,
+} from "./acp/door.js";
+export {
+  type DoorStatus,
+  doorStatus,
+  type InstallResult,
+  installDoor,
+} from "./acp/install.js";
+export { AcpModelCheck } from "./acp/model-check.js";
+export { doorInstallRoot } from "./acp/resolve.js";
+export { testedDoor } from "./acp/tested.js";
+/**
  * Dispatch: CodonRunner obtains its manager here without naming a class, and
  * asks whether any harness runs a model at all.
  */
 export {
   assertCodonRuntime,
   createProcessManager,
+  defaultCodonHarness,
+  describeHarness,
+  harnessUnavailable,
   type ReplayConfig,
   selectHarness,
 } from "./dispatch.js";

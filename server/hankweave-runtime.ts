@@ -13,6 +13,7 @@ import { DEFAULT_CONFIG, TIMEOUTS } from "./config.js";
 import { synthesizeMissingFailureReason } from "./error-classification.js";
 import { EventJournal } from "./event-journal.js";
 import { ExecutionLayout } from "./execution-layout.js";
+import { assertHarnessesUnchanged } from "./execution-planner.js";
 import { updateExecutionRuntimeMetadata } from "./execution-setup.js";
 import {
   analyzeExecutionThread,
@@ -523,6 +524,16 @@ export class HankweaveRuntime extends TypedEventEmitter<ServerInternalEvents> {
     this.logger.log(`[DEBUG] Initializing state manager...`);
     await this.stateManager.initialize();
     this.logger.log(`[DEBUG] State manager initialized`);
+
+    // Before anything else starts: a resumed execution keeps the harnesses
+    // its saved plan records (the codons arrive with theirs pinned).
+    if (!this.replay && this.config.isResuming) {
+      assertHarnessesUnchanged(
+        this.stateManager.getState().executionPlan,
+        this.config.codons,
+        path.basename(this.config.executionPath),
+      );
+    }
 
     // Initialize replay policy (manifest load).
     await this.replay?.initializeForStartup({

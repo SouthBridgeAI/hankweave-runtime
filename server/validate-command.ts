@@ -191,6 +191,8 @@ export interface ValidateOptions {
   startNew: boolean;
   /** Optional model override from CLI --model flag */
   modelOverride?: string;
+  /** The operator's harness for every codon (--harness > HANKWEAVE_RUNTIME_HARNESS > hankweave.json) */
+  harnessOverride?: string;
   /** Original URL if this is a remote hank (for display in run hint) */
   originalUrl?: string;
   /** Preserve verified bundle bytes, including during replay. */
@@ -215,7 +217,7 @@ export interface ValidateOptions {
  * @throws Error if validation fails
  */
 export async function runValidation(options: ValidateOptions): Promise<void> {
-  const { dataPath, configPath, executionPath, startNew, modelOverride } = options;
+  const { dataPath, configPath, executionPath, startNew, modelOverride, harnessOverride } = options;
 
   // 1. Verify data source exists (validation should fail fast if it doesn't)
   if (!fs.existsSync(dataPath)) {
@@ -256,6 +258,7 @@ export async function runValidation(options: ValidateOptions): Promise<void> {
     executionPath: paths.executionPath,
     logger: validationLogger,
     modelOverride, // Pass through CLI model override if provided
+    harnessOverride,
     budgetPolicy: options.resolvedBudget,
   });
 

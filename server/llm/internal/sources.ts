@@ -31,6 +31,12 @@ export interface ModelOccurrence {
   effective: boolean;
   /** The codon's own `env` block, which overlays the process env at spawn. */
   codonEnv?: Readonly<Record<string, string>>;
+  /**
+   * A codon's explicit harness: the operator's (--harness,
+   * HANKWEAVE_RUNTIME_HARNESS, hankweave.json), else its own, its loop's, the
+   * hank's. Undefined: the run's default harness.
+   */
+  harness?: string;
 }
 
 export interface ModelSources {
@@ -52,17 +58,24 @@ const rawCodonSchema = z.object({
   // parsing), and its env block and sentinels still count. A malformed field
   // is the codon schema's to report.
   model: z.unknown().optional(),
+  harness: z.unknown().optional(),
   env: z.unknown().optional(),
   sentinels: z.unknown().optional(),
 });
-const rawLoopSchema = z.object({ type: z.literal("loop"), codons: z.array(z.unknown()) });
+const rawLoopSchema = z.object({
+  type: z.literal("loop"),
+  harness: z.unknown().optional(),
+  codons: z.array(z.unknown()),
+});
 const rawHankSchema = z.object({
   overrides: z.object({ model: z.unknown().optional() }).passthrough().optional(),
+  harness: z.unknown().optional(),
   hank: z.array(z.unknown()).optional(),
   models: z.unknown().optional(),
 });
 const rawRuntimeSchema = z.object({
   model: z.unknown().optional(),
+  harness: z.unknown().optional(),
   models: z.unknown().optional(),
   // unknown, not boolean: a mistyped value must not drop `model` and `models`
   // with it; loadRuntimeConfig reports the type error.
@@ -77,6 +90,8 @@ interface RawCodon {
   label: string;
   /** Undefined when the codon does not write one (an override supplies it). */
   model?: string;
+  /** Its own harness, else its loop's, else the hank's; undefined when none names one. */
+  harness?: string;
   env?: Record<string, string>;
   sentinels: unknown[];
 }
@@ -110,11 +125,22 @@ export function hankModelsLayer(rawHank: unknown): { layer?: UserModelLayer; pro
   return userModelLayer("hank.json", rawHankSchema.safeParse(rawHank).data?.models);
 }
 
-/** Every codon, loops flattened. */
-function codonsOf(items: readonly unknown[]): RawCodon[] {
+/**
+ * Every codon, loops flattened, each with its explicit harness as loadHankFile
+ * resolves it: the operator's override, else its own, its loop's, the hank's.
+ */
+function codonsOf(
+  items: readonly unknown[],
+  inherited: { operator?: string; container?: string },
+): RawCodon[] {
   return items.flatMap((item): RawCodon[] => {
     const loop = rawLoopSchema.safeParse(item);
-    if (loop.success) return codonsOf(loop.data.codons);
+    if (loop.success) {
+      return codonsOf(loop.data.codons, {
+        ...inherited,
+        container: str(loop.data.harness) ?? inherited.container,
+      });
+    }
     const codon = rawCodonSchema.safeParse(item);
     if (!codon.success) return [];
     const { model, env, sentinels } = codon.data;
@@ -124,6 +150,7 @@ function codonsOf(items: readonly unknown[]): RawCodon[] {
       {
         label: id ?? name ?? "?",
         model: typeof model === "string" ? model : undefined,
+        harness: inherited.operator ?? str(codon.data.harness) ?? inherited.container,
         env: stringEntries(env),
         sentinels: Array.isArray(sentinels) ? sentinels : [],
       },
@@ -198,6 +225,7 @@ function overrideLayers(
 function codonOccurrences(
   codons: readonly RawCodon[],
   overrides: readonly { spelling: string; origin: string }[],
+  operatorHarness: string | undefined,
 ): ModelOccurrence[] {
   const [effective, ...shadowed] = overrides;
   const shadowedOccurrences = shadowed.map(
@@ -206,6 +234,7 @@ function codonOccurrences(
       use: "codon",
       origin: `${origin} (shadowed by ${effective?.origin})`,
       effective: false,
+      harness: operatorHarness,
     }),
   );
   if (!effective) {
@@ -219,6 +248,7 @@ function codonOccurrences(
               origin: `codon '${codon.label}'`,
               effective: true,
               codonEnv: codon.env,
+              harness: codon.harness,
             },
           ],
     );
@@ -231,15 +261,24 @@ function codonOccurrences(
           origin: `${effective.origin} (codon '${codon.label}')`,
           effective: true,
           codonEnv: codon.env,
+          harness: codon.harness,
         }))
-      : [{ spelling: effective.spelling, use: "codon", origin: effective.origin, effective: true }];
+      : [
+          {
+            spelling: effective.spelling,
+            use: "codon",
+            origin: effective.origin,
+            effective: true,
+            harness: operatorHarness,
+          },
+        ];
   return [...forCodons, ...shadowedOccurrences];
 }
 
 /** Model spellings and `models` blocks from the raw configs. */
 export function collectModelSources(
   raw: RawModelConfigs,
-  options: { cliModel?: string; env: NodeJS.ProcessEnv },
+  options: { cliModel?: string; cliHarness?: string; env: NodeJS.ProcessEnv },
 ): ModelSources {
   const hank = rawHankSchema.safeParse(raw.hank).data;
   const runtime = rawRuntimeSchema.safeParse(raw.runtime).data;
@@ -247,11 +286,18 @@ export function collectModelSources(
     userModelLayer("hank.json", hank?.models),
     userModelLayer("hankweave.json", runtime?.models),
   ];
-  const codons = codonsOf(hank?.hank ?? []);
+  // The operator's harness, in resolveSettings' precedence: --harness >
+  // HANKWEAVE_RUNTIME_HARNESS > hankweave.json `harness`.
+  const operatorHarness =
+    options.cliHarness || options.env.HANKWEAVE_RUNTIME_HARNESS || str(runtime?.harness);
+  const codons = codonsOf(hank?.hank ?? [], {
+    operator: operatorHarness,
+    container: str(hank?.harness),
+  });
   const overrides = overrideLayers(options.cliModel, options.env, hank, runtime);
   return {
     occurrences: [
-      ...codonOccurrences(codons, overrides),
+      ...codonOccurrences(codons, overrides, operatorHarness),
       ...sentinelOccurrences(codons, raw.hankDir),
     ],
     user: blocks.flatMap((block) => (block.layer ? [block.layer] : [])),

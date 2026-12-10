@@ -1,4 +1,31 @@
-## [0.14.2] - 2026-12-07
+## [0.15.0] - 2026-12-10
+
+### Upgrading from 0.14
+
+0.15 lets each codon choose the agent it runs on. Existing hanks need no change:
+
+- **A hank that names no harness runs on pi, as before.** Claude Code is opt-in, per codon, after `hankweave harness add claude-code`.
+- **`HANKWEAVE_OMP` now changes only the default harness.** A codon that names `harness` keeps it.
+- **`--proxy`, `--without-proxy`, `--anthropic-base-url` and a `telemetry` block in `hankweave.json` are refused**, as 0.14 announced: remove them.
+- **Scripts that read Hankweave's output:** `Invalid model` now means only a misspelled model (`Can't run` is a model this harness can't run here), and the startup line `Runtime →` is now `Harness →`.
+
+### Added
+- **Harnesses you choose per codon (spec 73).** A codon, a loop or the hank root can set `"harness"`: `"pi"` (the default), `"omp"`, `"claude-code"`, or a custom ACP harness declared in `hankweave.json`. The operator overrides every codon with `--harness <id>`, `HANKWEAVE_RUNTIME_HARNESS`, or `hankweave.json` `harness`, in that precedence. `HANKWEAVE_OMP` now changes only the default: a codon that names a harness keeps it. The plan records the harness every codon runs on, the default included, and an execution keeps its harnesses: resuming it with settings that would move a planned codon to another harness (another `--harness`, `HANKWEAVE_OMP` set or unset, an edited `harness` field) is refused at startup, before anything runs, naming the codons; resume with the settings it ran with, or start a new execution with `--new`. Model checks are per harness: each codon model is confirmed by its own harness's check, so `anthropic/claude-haiku-4-5` can run on pi in one codon and on Claude Code in the next. `pi/…` spellings run only on pi or omp, and `continue-previous` across harnesses is refused at validation
+- **Claude Code over the Agent Client Protocol.** `harness: "claude-code"` runs a codon on Claude Code through `@agentclientprotocol/claude-agent-acp`, which the user installs; hankweave ships and depends on nothing of Claude Code. `hankweave harness add claude-code [--version <v>]` installs the last-tested adapter under `<HANKWEAVE_CACHE_DIR or ~/.hankweave>/harnesses/claude-code/<version>/`, and `hankweave harness list` shows installed versions beside the last-tested ones in the shipped `harnesses/tested.json`. The adapter is found through `HANKWEAVE_CLAUDE_ACP`, then an install, then `claude-agent-acp` on `PATH`; hankweave never installs one itself, and a missing one fails `--validate` and startup with the `hankweave harness add` command to run. Authentication stays with Claude Code (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token`, Bedrock credentials); each execution gets its own Claude Code config directory, so user settings, hooks, MCP servers and an interactive `claude login` stay out. The startup model check spends nothing: it checks the adapter's identity and capabilities, the Claude Code version, that the session takes the model, and the adapter's own auth status. Vetting: `intermediates/73-embeddable-hankweave/acp-vetting.md`
+- `requirements.harnesses` in `hank.json`: harnesses a hank needs, checked by `--validate` and at startup like `requirements.tools`, naming the `hankweave harness add` command for one that is missing
+- Custom ACP harnesses: `hankweave.json` `harnesses.<id> = { command, providers, fullAccessMode? }` runs any ACP-speaking agent as an untested harness. Only the operator's `hankweave.json` can name a command; a hank or bundle never can
+- `hankweave harness check <id> [--model <provider>/<model>]`: the startup check of a harness without a hank, spending nothing: the adapter starts, the session takes the model (`anthropic/claude-haiku-4-5` by default for Claude Code: a full id, since Claude Code takes an alias such as `haiku` even when its key or token is rejected, which would hide a wrong key), and the agent says it is signed in; it names the credential variables that are set, never their values, and exits 1 with every way to sign in when it isn't. `harness add` now ends with how to sign Claude Code in (and that `claude login` isn't used) and the `harness check` command
+- `--validate` warns when a dollar or token budget covers a codon on a custom ACP harness: such a harness reports usage only when the codon finishes, so the codon isn't stopped mid-way when it goes over; loops, extensions and later codons still check the cost it reported
+- Adapters install and run without Node: `hankweave harness add` uses npm, else `bun` on `PATH`, else the standalone Hankweave binary's own Bun, and an adapter whose script starts with `#!/usr/bin/env node` runs on Bun when Node isn't on `PATH`. On Windows the adapters' `.cmd` bins start, and stopping an agent stops its whole process tree
 
 ### Changed
-- **The models.dev licence text is `scripts/licenses/models.dev-LICENSE.md`** — Renamed from `models.dev-LICENSE` to match `bun-LICENSE.md`. `THIRD_PARTY_LICENSES` is unchanged.
+- A model the harness can't run here is reported as `Can't run '<model>': …` (no credentials, the harness unreachable or unavailable) instead of `Invalid model '<model>': …`, which now means only that the spelling is wrong. A Claude Code session that keeps `default` although the adapter offers the model and says it is signed in is reported as rejected credentials, with every way to sign in, instead of an unknown model with other models suggested
+- **The startup lines name the harnesses a run uses.** `Runtime → pi 1.7.0` (the embedded pi, whatever the codons ran on) is now `Harness →` followed by each harness the hank's codons run on, in plan order, with what will run: `pi 1.7.0`, `omp <binary>`, `claude-code (adapter 0.114.0)`, or `claude-code (not installed)`
+
+### Removed
+- **`--proxy`, `--without-proxy` and `--anthropic-base-url` are refused.** 0.14 accepted them with a warning and ignored them; now each stops the run with a message naming it. Hankweave has had no LLM proxy since 0.14
+- **A `telemetry` block in `hankweave.json` is refused.** 0.14 ignored it with a warning; now loading the file fails with a message naming the block. Hankweave has collected no telemetry since 0.14
+
+### Fixed
+- `--validate` printed every refused codon with a doubled bullet (`• - Codon …`); it is now `• Codon …`
+- A run refused at startup by the hank's own checks (a model its harness can't run here, a missing requirement, a rule the hank breaks) no longer prints a stack trace after its message, as `--validate` never did. An unexpected error (a bug) still prints one

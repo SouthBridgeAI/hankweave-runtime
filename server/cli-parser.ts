@@ -10,15 +10,14 @@ export function showDeprecationWarnings(args: ParsedCliArgs): void {
   if (args.ignoreDataMismatch) {
     console.warn(`⚠️  --ignore-data-mismatch is deprecated. Use --force instead.`);
   }
-  for (const flag of args.removedProxyFlags ?? []) {
-    console.warn(
-      `⚠️  ${flag} is deprecated and ignored (Hankweave no longer runs an LLM proxy). Remove it; Hankweave 0.15 will reject it.`,
-    );
-  }
 }
 
-/** The LLM proxy's flags, gone with the proxy in 0.14: accepted and ignored until 0.15 rejects them. */
-const REMOVED_PROXY_FLAGS = ["--proxy", "--without-proxy", "--anthropic-base-url"] as const;
+/** The LLM proxy's flags: ignored with a warning in 0.14, refused since 0.15. */
+const REMOVED_PROXY_FLAGS: ReadonlySet<string> = new Set([
+  "--proxy",
+  "--without-proxy",
+  "--anthropic-base-url",
+]);
 
 /**
  * Flags that take a value (support both --flag=value and --flag value)
@@ -33,6 +32,7 @@ const VALUE_FLAGS = new Set([
   "-p",
   "--model",
   "-m",
+  "--harness",
   "--idle-timeout",
   "--shim-idle-timeout",
   "--input",
@@ -44,7 +44,6 @@ const VALUE_FLAGS = new Set([
   "--max-time",
   "--restore-journal",
   "--diet-journal",
-  "--anthropic-base-url", // Deprecated and ignored: the LLM proxy is gone
 ]);
 
 /**
@@ -74,8 +73,6 @@ const BOOLEAN_FLAGS = new Set([
   "--attach",
   "--ignore-data-mismatch", // Deprecated: use --force instead
   "--overwrite-output",
-  "--proxy", // Deprecated and ignored: the LLM proxy is gone
-  "--without-proxy", // Deprecated and ignored: the LLM proxy is gone
 ]);
 
 /**
@@ -132,6 +129,8 @@ Configuration:
   --data <path>             Path to data source (default: config directory)
   -i, --input <text>        Use inline text as data input (highest priority)
   -m, --model <model>       Model override for every codon, as <provider>/<model>
+  --harness <id>            Harness for every codon: pi, omp, claude-code, or one
+                            hankweave.json declares (see 'hankweave harness --help')
 
 Server:
   -p, --port <port>         WebSocket server port (default: auto-select free port)
@@ -150,8 +149,6 @@ Other:
   --ignore-rig-failures     Ignore rig setup failures
   --attach                  Connect TUI to an already-running server (read-only mode)
   --ignore-data-mismatch    [Deprecated] Use --force instead
-  --proxy, --without-proxy  [Deprecated] Ignored: the LLM proxy is gone (0.15 rejects them)
-  --anthropic-base-url <url>  [Deprecated] Ignored: the LLM proxy is gone (0.15 rejects it)
   -h, --help                Show this help
   --version                 Show version
 
@@ -233,7 +230,6 @@ export interface ParsedCliArgs extends Omit<Partial<HankweaveConfig>, "version">
   ignoreRigFailures?: boolean; // --ignore-rig-failures
   attach?: boolean; // --attach
   ignoreDataMismatch?: boolean; // --ignore-data-mismatch (deprecated, use --force)
-  removedProxyFlags?: string[]; // --proxy, --without-proxy, --anthropic-base-url (deprecated, ignored)
   overwriteOutput?: boolean; // --overwrite-output
   replayDir?: string; // --replay <path> - replay from an execution directory dump
   restoreJournalPath?: string; // --restore-journal <executionPath> - rebuild a dieted event journal
@@ -274,7 +270,12 @@ export function parseCliArgs(args: string[]): ParsedCliArgs {
       const equalsIndex = arg.indexOf("=");
       const flagName = equalsIndex > 0 ? arg.substring(0, equalsIndex) : arg;
 
-      // Validate: check if flag is known
+      // Validate: refuse the removed proxy flags by name, then any unknown flag
+      if (REMOVED_PROXY_FLAGS.has(flagName)) {
+        throw new Error(
+          `'${flagName}' was removed: Hankweave no longer runs an LLM proxy. Remove it from the command.`,
+        );
+      }
       if (!ALL_KNOWN_FLAGS.has(flagName)) {
         throw new Error(`Unknown argument '${arg}'. Run with --help for available options.`);
       }
@@ -345,6 +346,12 @@ export function parseCliArgs(args: string[]): ParsedCliArgs {
   const modelArg = getFlagValue(args, "--model") || getFlagValue(args, "-m");
   if (modelArg) {
     result.model = modelArg;
+  }
+
+  // Parse harness (--harness): every codon's harness, over the hank's own
+  const harnessArg = getFlagValue(args, "--harness");
+  if (harnessArg) {
+    result.harness = harnessArg;
   }
 
   // Parse autostart (inverse of --no-autostart)
@@ -428,12 +435,6 @@ export function parseCliArgs(args: string[]): ParsedCliArgs {
   result.attach = args.includes("--attach");
   result.ignoreDataMismatch = args.includes("--ignore-data-mismatch");
   result.overwriteOutput = args.includes("--overwrite-output");
-  const removedProxyFlags = REMOVED_PROXY_FLAGS.filter((flag) =>
-    args.some((arg) => arg === flag || arg.startsWith(`${flag}=`)),
-  );
-  if (removedProxyFlags.length > 0) {
-    result.removedProxyFlags = removedProxyFlags;
-  }
 
   return result;
 }

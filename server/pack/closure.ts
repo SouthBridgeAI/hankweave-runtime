@@ -47,7 +47,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { hankFileSchema, loadCodonSequence } from "../config.js";
+import { hankFileSchema, loadCodonSequence, withEffectiveCodonSettings } from "../config.js";
 import { sentinelConfigSchema } from "../config-validation/sentinel.schema.js";
 import { assertGitAvailable } from "../git-support.js";
 import {
@@ -58,6 +58,7 @@ import {
   HankDir,
   type IgnoredEntry,
 } from "../hank-dir.js";
+import { defaultCodonHarness } from "../harness/index.js";
 import { modelHarnesses } from "../harnesses.js";
 import { Models } from "../llm/index.js";
 import {
@@ -1347,11 +1348,15 @@ function validateRootSnapshot(walker: ClosureWalker, hankBytes: Buffer): boolean
   // membership — bundled data, cache, probe results, this hank's own
   // `models` block, and the harnesses' offline catalogs — with no
   // credentials and no network. Authors pack without runtime keys.
-  const models = Models.loadForParsing({ hank: raw }, { harnesses: modelHarnesses() });
+  const models = Models.loadForParsing(
+    { hank: raw },
+    { harnesses: modelHarnesses(), defaultCodonHarness: defaultCodonHarness() },
+  );
   for (const problem of models.problems()) {
     walker.warn("models-block", "models", problem.replace(/^hank\.json models: /, ""));
   }
-  const parsed = hankFileSchema.safeParse(raw);
+  // Loop and hank `harness` reach their codons, so each model is checked with its harness.
+  const parsed = hankFileSchema.safeParse(withEffectiveCodonSettings(raw, {}));
   if (!parsed.success) {
     walker.error("schema-error", "hank.json", formatZodIssues(parsed.error));
     return false;
